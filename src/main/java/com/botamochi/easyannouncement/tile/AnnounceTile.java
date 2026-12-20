@@ -10,62 +10,115 @@ import net.fabricmc.fabric.api.screenhandler.v1.ExtendedScreenHandlerFactory;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.block.entity.BlockEntityType;
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.nbt.NbtCompound;
 import net.minecraft.nbt.NbtList;
+import net.minecraft.network.Packet;
 import net.minecraft.network.PacketByteBuf;
-import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.network.listener.ClientPlayPacketListener;
+import net.minecraft.network.packet.s2c.play.BlockEntityUpdateS2CPacket;
 import net.minecraft.screen.ScreenHandler;
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ServerWorld;
 import net.minecraft.text.Text;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
-// Removed SoundInstance import - using string storage instead
 
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFactory {
-    private int seconds = 0;  // 放送前の時間
+    public static final Identifier ANNOUNCE_START_ID = new Identifier(Easyannouncement.MOD_ID, "announce_start");
+
+    public static final long TRIGGER_CATCHUP_WINDOW_MS = 4000L;
+    public static final long TRAIN_STOP_COOLDOWN_MS = 45_000L;
+    public static final long COPY_CROSS_STATION_THRESHOLD_SQ = 64L * 64L;
+    private static final long MIN_TRIGGER_INTERVAL_MS = 1000L;
+    private static final long REPEAT_POST_TRIGGER_DELAY_MS = 5000L;
+    private static final int MIN_REPEAT_INTERVAL_SECONDS = 1;
+    private static final long BASE_PLAYBACK_TIMEOUT_MS = 120_000L;
+
+    private int seconds = 0;
     private List<Long> selectedPlatformIds = new ArrayList<>();
     private List<AnnouncementEntry> announcementEntries = new ArrayList<>();
-    private long lastMarkDirtyTime = 0;
-    private static final long MARK_DIRTY_INTERVAL = 1000; // 1 秒ごとに markDirty() を呼び出す
-    public static final Identifier ANNOUNCE_START_ID = new Identifier(Easyannouncement.MOD_ID, "announce_start");
-    private long lastAnnounceTriggerTime = 0;
-    private static final long MIN_TRIGGER_INTERVAL = 1000; // 例: 1 秒間隔
-    
-    // Sound configuration fields
-    private float soundVolume = 2.0F;  // Default volume (0.1 - 3.0)
-    private int soundRange = 64;       // Sound range in blocks (16 - 128)
-    private String attenuationType = "LINEAR"; // Sound attenuation type
-    
-    // Bounding box coordinates for announcement area
-    private boolean boundingBoxEnabled = false; // Enable/disable bounding box check
-    private int startX = -100;  // Default start X coordinate
-    private int startY = -64;   // Default start Y coordinate (bedrock level)
-    private int startZ = -100;  // Default start Z coordinate
-    private int endX = 100;     // Default end X coordinate
-    private int endY = 320;     // Default end Y coordinate (build height)
-    private int endZ = 100;     // Default end Z coordinate
-    
-    // Trigger mode - always EXACT (AT_OR_BEFORE/AT_OR_AFTER removed)
-    private String triggerMode = "EXACT";
-    private long lastTriggeredArrivalMillis = -1L;
+    private List<AnnouncementEntry> repeatEntries = new ArrayList<>();
 
-    // Repeat mode - continuously repeat announcement at interval
-    private boolean repeatMode = false;
-    private long lastRepeatTime = 0;
-    private boolean isAnnouncementPlaying = false;
-    private long announcementStartTime = 0;
-    
-    // Exclude players above the block from receiving announcements
+    // Sound configuration
+    private float soundVolume = 2.0F;
+    private int soundRange = 64;
+    private String attenuationType = "LINEAR";
+
+    // World-coordinate bounding box
+    private boolean boundingBoxEnabled = false;
+    private int startX = -100, startY = -64, startZ = -100;
+    private int endX = 100, endY = 320, endZ = 100;
+
+    // Trigger / Repeat config
+    private String triggerMode = "EXACT";
     private boolean excludePlayersAbove = false;
+    private int repeatIntervalSeconds = 60;
+
+    // Runtime state (not persisted)
+    private boolean registered = false;
+    private long lastAnnounceTriggerTime = 0;
+    private long lastRepeatTriggerTime = 0;
+    private long nextRepeatTime = 0;
+    private boolean isRepeatPlaying = false;
+    private boolean isTriggerPlaying = false;
+    private long activePlaybackId = 0;
+    private long playbackStartTime = 0;
+    private long currentPlaybackTimeoutMs = BASE_PLAYBACK_TIMEOUT_MS;
+    private long lastTriggerEndTime = 0;
+
+    // Stable per-train-stop cooldown map: platformId:routeId:stationIndex -> triggeredAtMs
+    private final Map<String, Long> triggeredTrains = new HashMap<>();
 
     public AnnounceTile(BlockPos pos, BlockState state) {
         super(EATile.EA_BLOCK_TILE, pos, state);
-        Easyannouncement.registerAnnounceTilePosition(pos);
+    }
+
+    // Factory for Bootstrap-free JUnit 5 testing
+    public static AnnounceTile createForTest(BlockPos pos) {
+        return new AnnounceTile((BlockEntityType<?>) null, pos, null);
+    }
+
+    private AnnounceTile(BlockEntityType<?> type, BlockPos pos, BlockState state) {
+        super(type, pos, state);
+    }
+
+    @Override
+    public void setWorld(World world) {
+        super.setWorld(world);
+        if (world != null && !world.isClient && !registered) {
+            registered = true;
+            Easyannouncement.registerAnnounceTilePosition(this);
+        }
+    }
+
+    public void onBlockPlaced() {
+        if (world != null && !world.isClient) {
+            resetRuntimeState();
+            syncConfigToPlayers();
+        }
+    }
+
+    private void resetRuntimeState() {
+        triggeredTrains.clear();
+        isTriggerPlaying = false;
+        isRepeatPlaying = false;
+        playbackStartTime = 0;
+        nextRepeatTime = 0;
+        lastAnnounceTriggerTime = 0;
+        lastRepeatTriggerTime = 0;
+        lastTriggerEndTime = 0;
     }
 
     public static RailwayData getRailwayData(World world) {
@@ -75,299 +128,323 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
     @Override
     public ScreenHandler createMenu(int syncId, PlayerInventory inv, PlayerEntity player) {
         if (player instanceof ServerPlayerEntity serverPlayer) {
-            AnnounceSendToClient.sendToClient(serverPlayer, pos, seconds, selectedPlatformIds, announcementEntries,
-                soundVolume, soundRange, attenuationType, boundingBoxEnabled,
-                startX, startY, startZ, endX, endY, endZ, triggerMode, repeatMode, excludePlayersAbove);
+            sendConfigPacket(serverPlayer);
         }
         return new MainScreenHandler(syncId, inv, this);
     }
 
-    public void startAnnouncement(ServerPlayerEntity player) {
-        if (!world.isClient) {
-            // Ensure we have valid announcement entries
-            if (announcementEntries.isEmpty()) {
-    
-                return;
+    @Override
+    public Packet<ClientPlayPacketListener> toUpdatePacket() {
+        return BlockEntityUpdateS2CPacket.create(this);
+    }
+
+    @Override
+    public NbtCompound toInitialChunkDataNbt() {
+        return createNbt();
+    }
+
+    // ========================================================================
+    // PURE LOGIC HELPERS (unit-testable & shared with client)
+    // ========================================================================
+
+    public static String buildTrainStopKey(long platformId, long routeId, int currentStationIndex) {
+        return platformId + ":" + routeId + ":" + currentStationIndex;
+    }
+
+    public static boolean shouldTriggerTrain(long timeUntilArrivalMs, int thresholdSeconds) {
+        if (thresholdSeconds > 0) {
+            long thresholdMs = thresholdSeconds * 1000L;
+            return timeUntilArrivalMs <= thresholdMs && timeUntilArrivalMs >= thresholdMs - TRIGGER_CATCHUP_WINDOW_MS;
+        } else if (thresholdSeconds == 0) {
+            return timeUntilArrivalMs <= 500L && timeUntilArrivalMs >= -TRIGGER_CATCHUP_WINDOW_MS;
+        } else {
+            long thresholdMs = thresholdSeconds * 1000L;
+            return timeUntilArrivalMs <= thresholdMs && timeUntilArrivalMs >= thresholdMs - TRIGGER_CATCHUP_WINDOW_MS;
+        }
+    }
+
+    public static String[] formatLocalHhMm(long epochMillis, ZoneId zone) {
+        if (epochMillis <= 0) {
+            return new String[]{"00", "00"};
+        }
+        ZonedDateTime zdt = Instant.ofEpochMilli(epochMillis).atZone(zone != null ? zone : ZoneId.systemDefault());
+        return new String[]{
+            String.format("%02d", zdt.getHour()),
+            String.format("%02d", zdt.getMinute())
+        };
+    }
+
+    public static boolean isPointInConfiguredRange(double px, double py, double pz, int playerBlockY,
+                                                   BlockPos blockPos, int soundRange,
+                                                   boolean excludePlayersAbove, boolean boundingBoxEnabled,
+                                                   int startX, int startY, int startZ,
+                                                   int endX, int endY, int endZ) {
+        double dx = px - (blockPos.getX() + 0.5);
+        double dy = py - (blockPos.getY() + 0.5);
+        double dz = pz - (blockPos.getZ() + 0.5);
+        if (dx * dx + dy * dy + dz * dz > (double) soundRange * soundRange) {
+            return false;
+        }
+        if (excludePlayersAbove && playerBlockY > blockPos.getY()) {
+            return false;
+        }
+        if (boundingBoxEnabled) {
+            double minX = Math.min(startX, endX);
+            double minY = Math.min(startY, endY);
+            double minZ = Math.min(startZ, endZ);
+            double maxX = Math.max(startX, endX) + 1.0;
+            double maxY = Math.max(startY, endY) + 1.0;
+            double maxZ = Math.max(startZ, endZ) + 1.0;
+            if (px < minX || px > maxX || py < minY || py > maxY || pz < minZ || pz > maxZ) {
+                return false;
             }
-            
-            // Compute chosen schedule with its originating platform
+        }
+        return true;
+    }
+
+    private long computePlaybackTimeoutMs(List<AnnouncementEntry> entries) {
+        long extraDelay = 0;
+        for (AnnouncementEntry e : entries) {
+            extraDelay += Math.max(0, e.getDelaySeconds()) * 1000L;
+        }
+        return BASE_PLAYBACK_TIMEOUT_MS + extraDelay;
+    }
+
+    // ========================================================================
+    // SERVER TICK
+    // ========================================================================
+
+    public void tick(World world, BlockPos pos, BlockState state) {
+        if (world == null || world.isClient || world.getServer() == null || world.getServer().isStopping()) {
+            return;
+        }
+        if (!(world instanceof ServerWorld serverWorld)) {
+            return;
+        }
+
+        long currentTime = System.currentTimeMillis();
+
+        // Safety recovery if a client disconnects before sending ANNOUNCEMENT_FINISHED_ID
+        if ((isTriggerPlaying || isRepeatPlaying) && playbackStartTime > 0
+            && (currentTime - playbackStartTime > currentPlaybackTimeoutMs)) {
+            isTriggerPlaying = false;
+            isRepeatPlaying = false;
+            playbackStartTime = 0;
+            lastTriggerEndTime = currentTime;
+            int effectiveInterval = Math.max(repeatIntervalSeconds, MIN_REPEAT_INTERVAL_SECONDS);
+            nextRepeatTime = currentTime + (effectiveInterval * 1000L);
+        }
+
+        List<ServerPlayerEntity> eligiblePlayers = getEligiblePlayers(serverWorld, pos);
+        if (eligiblePlayers.isEmpty()) {
+            return;
+        }
+
+        // Prune expired train stop dedup entries
+        triggeredTrains.entrySet().removeIf(e -> currentTime - e.getValue() > TRAIN_STOP_COOLDOWN_MS);
+
+        boolean hasTriggerEntries = !announcementEntries.isEmpty();
+        boolean triggeredThisTick = false;
+
+        // 1. Handle train trigger announcements (highest priority)
+        if (hasTriggerEntries && !selectedPlatformIds.isEmpty()) {
             RailwayData railwayData = RailwayData.getInstance(world);
             ChosenSchedule chosen = getNextScheduleEntryWithPlatform(railwayData, selectedPlatformIds);
-            
-            String calculatedDestination;
-            String calculatedRouteType;
-            String hh;
-            String mm;
-            long chosenPlatformId = -1L;
-            long chosenRouteId = -1L;
-            int chosenCurrentStationIndex = -1;
-            
             if (chosen != null && chosen.entry != null) {
-                chosenPlatformId = chosen.platformId;
-                chosenRouteId = chosen.entry.routeId;
-                chosenCurrentStationIndex = chosen.entry.currentStationIndex;
-                
-                // Derive destination based on the chosen route and current station index
-                final mtr.data.Route route = railwayData != null ? railwayData.dataCache.routeIdMap.get(chosen.entry.routeId) : null;
-                if (route != null) {
-                    String customDest = route.getDestination(Math.min(chosen.entry.currentStationIndex, route.platformIds.size() - 1));
-                    if (customDest != null && !customDest.isEmpty()) {
-                        int lastPipeIndex = customDest.lastIndexOf('|');
-                        calculatedDestination = (lastPipeIndex != -1 && lastPipeIndex < customDest.length() - 1
-                                ? customDest.substring(lastPipeIndex + 1)
-                                : customDest).toLowerCase().trim();
-                    } else {
-                        String finalDestination = null;
-                        long lastPlatformId = route.getLastPlatformId();
-                        mtr.data.Platform lastPlatform = railwayData.dataCache.platformIdMap.get(lastPlatformId);
-                        mtr.data.Station lastStation = railwayData.dataCache.platformIdToStation.get(lastPlatformId);
-                        if (lastPlatform != null && lastStation != null) {
-                            finalDestination = lastStation.name;
+                long timeUntilArrivalMs = chosen.entry.arrivalMillis - currentTime;
+                String trainKey = buildTrainStopKey(chosen.platformId, chosen.entry.routeId, chosen.entry.currentStationIndex);
+
+                if (!triggeredTrains.containsKey(trainKey)
+                    && shouldTriggerTrain(timeUntilArrivalMs, seconds)
+                    && currentTime - lastAnnounceTriggerTime >= MIN_TRIGGER_INTERVAL_MS) {
+
+                    triggeredTrains.put(trainKey, currentTime);
+                    lastAnnounceTriggerTime = currentTime;
+                    triggeredThisTick = true;
+
+                    if (isRepeatPlaying) {
+                        for (ServerPlayerEntity player : eligiblePlayers) {
+                            AnnounceSendToClient.sendStopPacket(player, pos);
                         }
-                        if (finalDestination != null) {
-                            int lastPipeIndex = finalDestination.lastIndexOf('|');
-                            if (lastPipeIndex != -1 && lastPipeIndex < finalDestination.length() - 1) {
-                                calculatedDestination = finalDestination.substring(lastPipeIndex + 1).toLowerCase().trim();
-                            } else {
-                                calculatedDestination = finalDestination.toLowerCase().trim();
-                            }
-                        } else {
-                            calculatedDestination = "destination_unknown";
-                        }
+                        isRepeatPlaying = false;
                     }
-                    // Derive route type consistent with chosen route
-                    if (route.routeType != null) {
-                        switch (route.routeType) {
-                            case LIGHT_RAIL:
-                                if (route.lightRailRouteNumber != null && !route.lightRailRouteNumber.isEmpty()) {
-                                    int lastPipeIndex = route.lightRailRouteNumber.lastIndexOf('|');
-                                    String code = (lastPipeIndex != -1 && lastPipeIndex < route.lightRailRouteNumber.length() - 1)
-                                            ? route.lightRailRouteNumber.substring(lastPipeIndex + 1)
-                                            : route.lightRailRouteNumber;
-                                    calculatedRouteType = code.toLowerCase().trim();
-                                } else {
-                                    calculatedRouteType = "light_rail";
-                                }
-                                break;
-                            case HIGH_SPEED:
-                                calculatedRouteType = "high_speed";
-                                break;
-                            case NORMAL:
-                            default:
-                                calculatedRouteType = "";
-                                break;
-                        }
-                    } else if (route.lightRailRouteNumber != null && !route.lightRailRouteNumber.isEmpty()) {
-                        int lastPipeIndex = route.lightRailRouteNumber.lastIndexOf('|');
-                        String result;
-                        if (lastPipeIndex != -1 && lastPipeIndex < route.lightRailRouteNumber.length() - 1) {
-                            result = route.lightRailRouteNumber.substring(lastPipeIndex + 1).toLowerCase().trim();
-                        } else {
-                            result = route.lightRailRouteNumber.toLowerCase().trim();
-                        }
-                        calculatedRouteType = result;
-                    } else {
-                        calculatedRouteType = "";
-                    }
-                } else {
-                    calculatedDestination = "route_unknown";
-                    calculatedRouteType = "";
-                }
-                // HH:MM from the chosen entry arrivalMillis + dwell time (departure time)
-                // Get dwell time from the platform
-                long departureMillis = chosen.entry.arrivalMillis;
-                mtr.data.Platform platform = railwayData != null ? railwayData.dataCache.platformIdMap.get(chosen.platformId) : null;
-                if (platform != null) {
-                    // dwellTime is in seconds, convert to milliseconds
-                    departureMillis = chosen.entry.arrivalMillis + (platform.getDwellTime() * 1000L);
-                }
-                java.time.ZonedDateTime zdt = java.time.Instant.ofEpochMilli(departureMillis).atZone(java.time.ZoneId.systemDefault());
-                hh = String.format("%02d", zdt.getHour());
-                mm = String.format("%02d", zdt.getMinute());
-            } else {
-                // Fallback to existing computations if no schedule found
-                String calculatedDestinationFallback = getDestination(selectedPlatformIds);
-                String calculatedRouteTypeFallback = getRouteType(selectedPlatformIds);
-                String[] hhmm = getNextArrivalHhMm(world, selectedPlatformIds);
-                hh = hhmm[0];
-                mm = hhmm[1];
-                calculatedDestination = calculatedDestinationFallback;
-                calculatedRouteType = calculatedRouteTypeFallback;
-            }
-            
-            AnnounceSendToClient.sendAnnounceStartPacket(player, selectedPlatformIds, pos, announcementEntries, calculatedDestination, calculatedRouteType, hh, mm, chosenPlatformId, chosenRouteId, chosenCurrentStationIndex);
-        }
-    }
 
-    public void tick(World world, BlockPos pos, BlockState state) { // インスタンスメソッドに変更
-        if (world.isClient || world.getServer().isStopping()) return; // ポーズ中は早期リターン
+                    long playbackId = ++activePlaybackId;
+                    isTriggerPlaying = true;
+                    playbackStartTime = currentTime;
+                    currentPlaybackTimeoutMs = computePlaybackTimeoutMs(announcementEntries);
+                    nextRepeatTime = Long.MAX_VALUE;
 
-        long currentTime = System.currentTimeMillis();
-
-        // Handle repeat mode - wait for announcement to finish, then repeat after interval
-        if (repeatMode) {
-            // User-specified interval in milliseconds
-            long repeatIntervalMs = (long) getSeconds() * 1000L;
-            if (repeatIntervalMs <= 0) {
-                repeatIntervalMs = 60000; // Default to 60 seconds minimum
-            }
-
-            // Check if we're currently waiting for announcement to finish
-            if (isAnnouncementPlaying) {
-                // Fallback: if no client notification comes for too long (30 seconds), assume finished
-                if (currentTime - announcementStartTime >= 30000) {
-                    isAnnouncementPlaying = false;
-                    lastRepeatTime = currentTime;
-                }
-                return; // Don't trigger new announcement while one is playing
-            }
-
-            // Check if it's time to repeat (counting from when last announcement finished)
-            if (currentTime - lastRepeatTime >= repeatIntervalMs) {
-                if (currentTime - lastAnnounceTriggerTime >= MIN_TRIGGER_INTERVAL) {
-                    if (world.getServer() != null) {
-                        // Count players who would receive the announcement
-                        int playerCount = 0;
-                        for (ServerPlayerEntity player : world.getServer().getPlayerManager().getPlayerList()) {
-                            if (excludePlayersAbove && player.getBlockY() > pos.getY()) {
-                                continue;
-                            }
-                            playerCount++;
-                        }
-
-                        // Only trigger if there are players to notify
-                        if (playerCount > 0) {
-                            for (ServerPlayerEntity player : world.getServer().getPlayerManager().getPlayerList()) {
-                                // Skip players above the block if this setting is enabled
-                                if (excludePlayersAbove && player.getBlockY() > pos.getY()) {
-                                    continue;
-                                }
-                                startAnnouncement(player);
-                            }
-                            // Update shared state AFTER all players have been notified
-                            lastAnnounceTriggerTime = currentTime;
-                            announcementStartTime = currentTime;
-                            isAnnouncementPlaying = true;
-                        }
+                    ResolvedScheduleInfo info = resolveScheduleInfo(railwayData, chosen);
+                    for (ServerPlayerEntity player : eligiblePlayers) {
+                        AnnounceSendToClient.sendAnnounceStartPacket(
+                            player, selectedPlatformIds, pos, announcementEntries,
+                            info.destination, info.routeType, info.hh, info.mm,
+                            info.platformId, info.routeId, info.currentStationIndex,
+                            false, playbackId
+                        );
                     }
                 }
             }
-            return; // Skip normal trigger mode when in repeat mode
         }
 
-        // Normal trigger mode (not repeat mode)
-        RailwayData railwayData = RailwayData.getInstance(world);
-        final ScheduleEntry next = getNextScheduleEntry(railwayData, selectedPlatformIds);
-        if (next != null) {
-            long ticksUntilArrival = (next.arrivalMillis - currentTime) / 50; // ms -> ticks
-            long threshold = (long) getSeconds() * 20L;
-            // EXACT mode: 使用範圍比較而非精確匹配，避免時間精度問題，允許 ±1 tick 的誤差範圍
-            boolean conditionMet = Math.abs(ticksUntilArrival - threshold) <= 1;
-            if (conditionMet && lastTriggeredArrivalMillis != next.arrivalMillis) {
-                if (currentTime - lastAnnounceTriggerTime >= MIN_TRIGGER_INTERVAL) {
-                    if (world.getServer() != null) {
-                        // Count players who would receive the announcement
-                        int playerCount = 0;
-                        for (ServerPlayerEntity player : world.getServer().getPlayerManager().getPlayerList()) {
-                            if (excludePlayersAbove && player.getBlockY() > pos.getY()) {
-                                continue;
-                            }
-                            playerCount++;
-                        }
+        // 2. Handle repeat announcements (only when no trigger is active)
+        if (!triggeredThisTick && !repeatEntries.isEmpty() && !isTriggerPlaying && !isRepeatPlaying) {
+            if (lastTriggerEndTime == 0 || currentTime - lastTriggerEndTime >= REPEAT_POST_TRIGGER_DELAY_MS) {
+                int effectiveInterval = Math.max(repeatIntervalSeconds, MIN_REPEAT_INTERVAL_SECONDS);
+                if (currentTime >= nextRepeatTime && currentTime - lastRepeatTriggerTime >= MIN_TRIGGER_INTERVAL_MS) {
+                    long playbackId = ++activePlaybackId;
+                    isRepeatPlaying = true;
+                    playbackStartTime = currentTime;
+                    currentPlaybackTimeoutMs = computePlaybackTimeoutMs(repeatEntries);
+                    lastRepeatTriggerTime = currentTime;
+                    nextRepeatTime = currentTime + (effectiveInterval * 1000L);
 
-                        // Only trigger if there are players to notify
-                        if (playerCount > 0) {
-                            for (ServerPlayerEntity player : world.getServer().getPlayerManager().getPlayerList()) {
-                                // Skip players above the block if this setting is enabled
-                                if (excludePlayersAbove && player.getBlockY() > pos.getY()) {
-                                    continue;
-                                }
-                                startAnnouncement(player);
-                            }
-                            // Update shared state AFTER all players have been notified
-                            lastAnnounceTriggerTime = currentTime;
-                            lastTriggeredArrivalMillis = next.arrivalMillis;
-                        }
+                    RailwayData railwayData = RailwayData.getInstance(world);
+                    ChosenSchedule chosen = getNextScheduleEntryWithPlatform(railwayData, selectedPlatformIds);
+                    ResolvedScheduleInfo info = resolveScheduleInfo(railwayData, chosen);
+
+                    for (ServerPlayerEntity player : eligiblePlayers) {
+                        AnnounceSendToClient.sendAnnounceStartPacket(
+                            player, selectedPlatformIds, pos, repeatEntries,
+                            info.destination, info.routeType, info.hh, info.mm,
+                            info.platformId, info.routeId, info.currentStationIndex,
+                            true, playbackId
+                        );
                     }
                 }
             }
         }
     }
 
-    public static void tick(World world, BlockPos pos, BlockState state, AnnounceTile announceTile) { // 追加: AnnounceTileインスタンスからtickメソッドを呼ぶためのstaticメソッド
-        announceTile.tick(world, pos, state);
-    }
-
-    private static boolean checkTrainApproaching(World world, long platformId, int secondsBefore) {
-        RailwayData railwayData = RailwayData.getInstance(world);
-        if (railwayData == null) return false;
-
-        List<ScheduleEntry> schedules = railwayData.getSchedulesAtPlatform(platformId);
-        if (schedules == null || schedules.isEmpty()) return false;
-
-        long currentTime = System.currentTimeMillis();
-        for (ScheduleEntry entry : schedules) {
-            if ((entry.arrivalMillis - currentTime) / 50 == secondsBefore * 20) {
-                return true;
+    private List<ServerPlayerEntity> getEligiblePlayers(ServerWorld serverWorld, BlockPos pos) {
+        List<ServerPlayerEntity> result = new ArrayList<>();
+        for (ServerPlayerEntity player : serverWorld.getPlayers()) {
+            if (player.getWorld() == serverWorld && isPointInConfiguredRange(
+                player.getX(), player.getY(), player.getZ(), player.getBlockY(),
+                pos, soundRange, excludePlayersAbove, boundingBoxEnabled,
+                startX, startY, startZ, endX, endY, endZ
+            )) {
+                result.add(player);
             }
         }
-        return false;
+        return result;
     }
 
-    private ScheduleEntry getNextScheduleEntry(RailwayData railwayData, List<Long> platformIds) {
-        if (railwayData == null || platformIds == null || platformIds.isEmpty()) return null;
-
-        final List<ScheduleEntry> all = new ArrayList<>();
-        for (long pid : platformIds) {
-            final List<ScheduleEntry> schedules = railwayData.getSchedulesAtPlatform(pid);
-            if (schedules != null) {
-                all.addAll(schedules);
-            }
+    public void onAnnouncementFinished(long playbackId) {
+        if (playbackId > 0 && playbackId != activePlaybackId) {
+            return;
         }
-        if (all.isEmpty()) return null;
-
-        final long now = System.currentTimeMillis();
-        all.removeIf(se -> se.arrivalMillis < now);
-        if (all.isEmpty()) return null;
-
-        all.sort((a, b) -> Long.compare(a.arrivalMillis, b.arrivalMillis));
-
-        // Prefer non-terminating trains (like PIDS), fallback to terminating if none
-        ScheduleEntry best = null;
-        ScheduleEntry bestTerminating = null;
-        for (final ScheduleEntry se : all) {
-            final Route r = railwayData.dataCache.routeIdMap.get(se.routeId);
-            if (r == null) continue;
-            final boolean isTerminating = se.currentStationIndex >= r.platformIds.size() - 1;
-            if (!isTerminating) {
-                best = se;
-                break;
-            } else if (bestTerminating == null) {
-                bestTerminating = se;
-            }
+        if (!isTriggerPlaying && !isRepeatPlaying) {
+            return;
         }
-        return best != null ? best : bestTerminating;
+        long now = System.currentTimeMillis();
+        isTriggerPlaying = false;
+        isRepeatPlaying = false;
+        playbackStartTime = 0;
+        lastTriggerEndTime = now;
+        int effectiveInterval = Math.max(repeatIntervalSeconds, MIN_REPEAT_INTERVAL_SECONDS);
+        nextRepeatTime = now + (effectiveInterval * 1000L);
     }
 
-    // Helper class and method to return chosen schedule with its originating platformId
+    public void onAnnouncementFinished() {
+        onAnnouncementFinished(activePlaybackId);
+    }
+
+    // ========================================================================
+    // MTR 3 SCHEDULE RESOLUTION (uses exact chosen platform for dwellTime!)
+    // ========================================================================
     private static final class ChosenSchedule {
-        private final long platformId;
-        private final ScheduleEntry entry;
-        private ChosenSchedule(long platformId, ScheduleEntry entry) {
+        final long platformId;
+        final ScheduleEntry entry;
+        ChosenSchedule(long platformId, ScheduleEntry entry) {
             this.platformId = platformId;
             this.entry = entry;
         }
     }
 
+    private static final class ResolvedScheduleInfo {
+        String destination = "destination_unknown";
+        String routeType = "";
+        String hh = "00";
+        String mm = "00";
+        long platformId = -1L;
+        long routeId = -1L;
+        int currentStationIndex = -1;
+    }
+
+    private ResolvedScheduleInfo resolveScheduleInfo(RailwayData railwayData, ChosenSchedule chosen) {
+        ResolvedScheduleInfo info = new ResolvedScheduleInfo();
+        if (chosen == null || chosen.entry == null || railwayData == null) {
+            return info;
+        }
+        info.platformId = chosen.platformId;
+        info.routeId = chosen.entry.routeId;
+        info.currentStationIndex = chosen.entry.currentStationIndex;
+
+        final Route route = railwayData.dataCache.routeIdMap.get(chosen.entry.routeId);
+        if (route != null) {
+            String customDest = route.getDestination(Math.min(chosen.entry.currentStationIndex, Math.max(0, route.platformIds.size() - 1)));
+            if (customDest != null && !customDest.isEmpty()) {
+                info.destination = extractAfterLastPipe(customDest);
+            } else {
+                long lastPlatformId = route.getLastPlatformId();
+                Station lastStation = railwayData.dataCache.platformIdToStation.get(lastPlatformId);
+                if (lastStation != null && lastStation.name != null) {
+                    info.destination = extractAfterLastPipe(lastStation.name);
+                }
+            }
+
+            if (route.routeType != null) {
+                switch (route.routeType) {
+                    case LIGHT_RAIL:
+                        info.routeType = (route.lightRailRouteNumber != null && !route.lightRailRouteNumber.isEmpty())
+                            ? extractAfterLastPipe(route.lightRailRouteNumber)
+                            : "light_rail";
+                        break;
+                    case HIGH_SPEED:
+                        info.routeType = "high_speed";
+                        break;
+                    case NORMAL:
+                    default:
+                        info.routeType = "";
+                        break;
+                }
+            } else if (route.lightRailRouteNumber != null && !route.lightRailRouteNumber.isEmpty()) {
+                info.routeType = extractAfterLastPipe(route.lightRailRouteNumber);
+            }
+        }
+
+        // Compute departure time using the ACTUAL chosen platform's dwellTime
+        long departureMillis = chosen.entry.arrivalMillis;
+        Platform platform = railwayData.dataCache.platformIdMap.get(chosen.platformId);
+        if (platform != null) {
+            departureMillis = chosen.entry.arrivalMillis + (platform.getDwellTime() * 1000L);
+        }
+        String[] hhmm = formatLocalHhMm(departureMillis, ZoneId.systemDefault());
+        info.hh = hhmm[0];
+        info.mm = hhmm[1];
+        return info;
+    }
+
+    private static String extractAfterLastPipe(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        int lastPipe = raw.lastIndexOf('|');
+        String sub = (lastPipe != -1 && lastPipe < raw.length() - 1) ? raw.substring(lastPipe + 1) : raw;
+        return sub.toLowerCase().trim();
+    }
+
     private ChosenSchedule getNextScheduleEntryWithPlatform(RailwayData railwayData, List<Long> platformIds) {
         if (railwayData == null || platformIds == null || platformIds.isEmpty()) return null;
-        final java.util.List<ChosenSchedule> all = new java.util.ArrayList<>();
+        final List<ChosenSchedule> all = new ArrayList<>();
         final long now = System.currentTimeMillis();
+        // Allow slightly past arrivalMillis (up to 4s) for 0 / negative seconds trigger catch-up
+        final long minMillis = now - TRIGGER_CATCHUP_WINDOW_MS - (Math.max(0, -seconds) * 1000L);
         for (long pid : platformIds) {
-            final java.util.List<ScheduleEntry> schedules = railwayData.getSchedulesAtPlatform(pid);
+            final List<ScheduleEntry> schedules = railwayData.getSchedulesAtPlatform(pid);
             if (schedules != null) {
                 for (ScheduleEntry se : schedules) {
-                    if (se.arrivalMillis >= now) {
+                    if (se.arrivalMillis >= minMillis) {
                         all.add(new ChosenSchedule(pid, se));
                     }
                 }
@@ -375,6 +452,7 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         }
         if (all.isEmpty()) return null;
         all.sort((a, b) -> Long.compare(a.entry.arrivalMillis, b.entry.arrivalMillis));
+
         ChosenSchedule best = null;
         ChosenSchedule bestTerminating = null;
         for (final ChosenSchedule cs : all) {
@@ -391,180 +469,16 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         return best != null ? best : bestTerminating;
     }
 
-    @Override
-    public Text getDisplayName() {
-        return Text.translatable(getCachedState().getBlock().getTranslationKey());
-    }
-
-    public List<Long> getSelectedPlatformIds() {
-        return new ArrayList<>(selectedPlatformIds);
-    }
-
-    public void setSelectedPlatformIds(List<Long> selectedPlatformIds) {
-        if (!this.selectedPlatformIds.equals(selectedPlatformIds)) {
-            this.selectedPlatformIds = new ArrayList<>(selectedPlatformIds);
-            markDirty();
-        }
-    }
-
-    public int getSeconds() {
-        return seconds;
-    }
-
-    public void setSeconds(int seconds) {
-        if (this.seconds != seconds) {
-            this.seconds = seconds;
-            markDirty();
-        }
-    }
-
-    // Sound configuration getters and setters
-    public float getSoundVolume() {
-        return soundVolume;
-    }
-
-    public void setSoundVolume(float soundVolume) {
-        if (this.soundVolume != soundVolume) {
-            this.soundVolume = Math.max(0.1F, Math.min(3.0F, soundVolume)); // Clamp between 0.1 and 3.0
-            markDirty();
-        }
-    }
-
-    public int getSoundRange() {
-        return soundRange;
-    }
-
-    public void setSoundRange(int soundRange) {
-        if (this.soundRange != soundRange) {
-            this.soundRange = Math.max(16, Math.min(128, soundRange)); // Clamp between 16 and 128
-            markDirty();
-        }
-    }
-
-    public String getAttenuationType() {
-        return attenuationType;
-    }
-
-    public void setAttenuationType(String attenuationType) {
-        if (!this.attenuationType.equals(attenuationType)) {
-            this.attenuationType = attenuationType;
-            markDirty();
-        }
-    }
-
-    // Bounding box coordinate getters and setters
-    public int getStartX() { return startX; }
-    public void setStartX(int startX) {
-        if (this.startX != startX) {
-            this.startX = startX;
-            markDirty();
-        }
-    }
-
-    public int getStartY() { return startY; }
-    public void setStartY(int startY) {
-        if (this.startY != startY) {
-            this.startY = startY;
-            markDirty();
-        }
-    }
-
-    public int getStartZ() { return startZ; }
-    public void setStartZ(int startZ) {
-        if (this.startZ != startZ) {
-            this.startZ = startZ;
-            markDirty();
-        }
-    }
-
-    public int getEndX() { return endX; }
-    public void setEndX(int endX) {
-        if (this.endX != endX) {
-            this.endX = endX;
-            markDirty();
-        }
-    }
-
-    public int getEndY() { return endY; }
-    public void setEndY(int endY) {
-        if (this.endY != endY) {
-            this.endY = endY;
-            markDirty();
-        }
-    }
-
-    public int getEndZ() { return endZ; }
-    public void setEndZ(int endZ) {
-        if (this.endZ != endZ) {
-            this.endZ = endZ;
-            markDirty();
-        }
-    }
-
-    public boolean isBoundingBoxEnabled() { return boundingBoxEnabled; }
-
-    public void setBoundingBoxEnabled(boolean boundingBoxEnabled) {
-        if (this.boundingBoxEnabled != boundingBoxEnabled) {
-            this.boundingBoxEnabled = boundingBoxEnabled;
-            markDirty();
-        }
-    }
-
-    public String getTriggerMode() { return triggerMode; }
-
-    public void setTriggerMode(String triggerMode) {
-        if (triggerMode == null) return;
-        if (!triggerMode.equals(this.triggerMode)) {
-            this.triggerMode = triggerMode;
-            markDirty();
-        }
-    }
-
-    public boolean isRepeatMode() { return repeatMode; }
-
-    public void setRepeatMode(boolean repeatMode) {
-        if (this.repeatMode != repeatMode) {
-            this.repeatMode = repeatMode;
-            // Reset repeat timer and state when mode changes
-            if (repeatMode) {
-                // Turning repeat mode ON
-                lastRepeatTime = System.currentTimeMillis();
-            } else {
-                // Turning repeat mode OFF - reset all repeat-related state
-                isAnnouncementPlaying = false;
-                announcementStartTime = 0;
-            }
-            markDirty();
-        }
-    }
-    
-    public boolean isExcludePlayersAbove() { return excludePlayersAbove; }
-    
-    public void setExcludePlayersAbove(boolean excludePlayersAbove) {
-        if (this.excludePlayersAbove != excludePlayersAbove) {
-            this.excludePlayersAbove = excludePlayersAbove;
-            markDirty();
-        }
-    }
-
-    /**
-     * Called when client notifies that announcement has finished playing
-     * This is used for accurate repeat timing
-     */
-    public void onAnnouncementFinished() {
-        if (repeatMode && isAnnouncementPlaying) {
-            isAnnouncementPlaying = false;
-            lastRepeatTime = System.currentTimeMillis(); // Start counting interval from when announcement actually finished
-        }
-    }
+    // ========================================================================
+    // NBT SERIALIZATION & COPY-BLOCK HANDLING
+    // ========================================================================
 
     @Override
     public void writeNbt(NbtCompound nbt) {
         super.writeNbt(nbt);
         nbt.putLongArray("PlatformId", selectedPlatformIds.stream().mapToLong(Long::longValue).toArray());
         nbt.putInt("TimeBeforeAnnounce", seconds);
-        
-        // Save announcement entries
+
         NbtList entriesList = new NbtList();
         for (AnnouncementEntry entry : announcementEntries) {
             NbtCompound entryNbt = new NbtCompound();
@@ -572,18 +486,14 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
             entriesList.add(entryNbt);
         }
         nbt.put("AnnouncementEntries", entriesList);
-        
-        // Legacy support for old selectedJson format
+
         if (!announcementEntries.isEmpty()) {
             nbt.putString("SelectedJson", announcementEntries.get(0).getJsonName());
         }
-        
-        // Save sound configuration
+
         nbt.putFloat("SoundVolume", soundVolume);
         nbt.putInt("SoundRange", soundRange);
         nbt.putString("AttenuationType", attenuationType);
-        
-        // Save bounding box coordinates
         nbt.putBoolean("BoundingBoxEnabled", boundingBoxEnabled);
         nbt.putInt("StartX", startX);
         nbt.putInt("StartY", startY);
@@ -591,15 +501,23 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         nbt.putInt("EndX", endX);
         nbt.putInt("EndY", endY);
         nbt.putInt("EndZ", endZ);
-        
-        // Save trigger mode
-        nbt.putString("TriggerMode", triggerMode);
 
-        // Save repeat mode
-        nbt.putBoolean("RepeatMode", repeatMode);
-        
-        // Save exclude players above setting
+        NbtList repeatEntriesList = new NbtList();
+        for (AnnouncementEntry entry : repeatEntries) {
+            NbtCompound entryNbt = new NbtCompound();
+            entry.writeNbt(entryNbt);
+            repeatEntriesList.add(entryNbt);
+        }
+        nbt.put("RepeatEntries", repeatEntriesList);
+
+        nbt.putString("TriggerMode", triggerMode);
         nbt.putBoolean("ExcludePlayersAbove", excludePlayersAbove);
+        nbt.putInt("RepeatIntervalSeconds", repeatIntervalSeconds);
+
+        // Save origin position for Ctrl+Middle-Click / /clone / Structure copy detection
+        nbt.putInt("SavedPosX", pos.getX());
+        nbt.putInt("SavedPosY", pos.getY());
+        nbt.putInt("SavedPosZ", pos.getZ());
     }
 
     @Override
@@ -610,11 +528,10 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
             selectedPlatformIds.add(id);
         }
         seconds = nbt.getInt("TimeBeforeAnnounce");
-        
-        // Read announcement entries
+
         announcementEntries.clear();
         if (nbt.contains("AnnouncementEntries")) {
-            NbtList entriesList = nbt.getList("AnnouncementEntries", 10); // 10 = NbtCompound type
+            NbtList entriesList = nbt.getList("AnnouncementEntries", 10);
             for (int i = 0; i < entriesList.size(); i++) {
                 NbtCompound entryNbt = entriesList.getCompound(i);
                 AnnouncementEntry entry = new AnnouncementEntry();
@@ -622,43 +539,67 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
                 announcementEntries.add(entry);
             }
         } else if (nbt.contains("SelectedJson")) {
-            // Legacy support: convert old selectedJson to new format
             String legacyJson = nbt.getString("SelectedJson");
             if (!legacyJson.isEmpty()) {
                 announcementEntries.add(new AnnouncementEntry(legacyJson, 0));
             }
-        }
-        
-        // Safety check: ensure we always have at least one default entry for very old blocks
-        if (announcementEntries.isEmpty() && !selectedPlatformIds.isEmpty()) {
+        } else if (!selectedPlatformIds.isEmpty()) {
+            // Only inject default for very old legacy blocks with neither AnnouncementEntries nor SelectedJson
             announcementEntries.add(new AnnouncementEntry("station_bell", 0));
         }
-        
-        // Load sound configuration with defaults
+
         soundVolume = nbt.contains("SoundVolume") ? nbt.getFloat("SoundVolume") : 2.0F;
         soundRange = nbt.contains("SoundRange") ? nbt.getInt("SoundRange") : 64;
         attenuationType = nbt.contains("AttenuationType") ? nbt.getString("AttenuationType") : "LINEAR";
-        
-        // Load bounding box coordinates with defaults
-        boundingBoxEnabled = nbt.contains("BoundingBoxEnabled") ? nbt.getBoolean("BoundingBoxEnabled") : false;
+        boundingBoxEnabled = nbt.contains("BoundingBoxEnabled") && nbt.getBoolean("BoundingBoxEnabled");
         startX = nbt.contains("StartX") ? nbt.getInt("StartX") : -100;
         startY = nbt.contains("StartY") ? nbt.getInt("StartY") : -64;
         startZ = nbt.contains("StartZ") ? nbt.getInt("StartZ") : -100;
         endX = nbt.contains("EndX") ? nbt.getInt("EndX") : 100;
         endY = nbt.contains("EndY") ? nbt.getInt("EndY") : 320;
         endZ = nbt.contains("EndZ") ? nbt.getInt("EndZ") : 100;
-        
-        // Load trigger mode
         triggerMode = nbt.contains("TriggerMode") ? nbt.getString("TriggerMode") : "EXACT";
 
-        // Load repeat mode
-        repeatMode = nbt.contains("RepeatMode") ? nbt.getBoolean("RepeatMode") : false;
+        repeatEntries.clear();
+        if (nbt.contains("RepeatEntries")) {
+            NbtList repeatEntriesList = nbt.getList("RepeatEntries", 10);
+            for (int i = 0; i < repeatEntriesList.size(); i++) {
+                NbtCompound entryNbt = repeatEntriesList.getCompound(i);
+                AnnouncementEntry entry = new AnnouncementEntry();
+                entry.readNbt(entryNbt);
+                repeatEntries.add(entry);
+            }
+        }
 
-        // Load exclude players above setting
-        excludePlayersAbove = nbt.contains("ExcludePlayersAbove") ? nbt.getBoolean("ExcludePlayersAbove") : false;
+        excludePlayersAbove = nbt.contains("ExcludePlayersAbove") && nbt.getBoolean("ExcludePlayersAbove");
+        repeatIntervalSeconds = nbt.contains("RepeatIntervalSeconds") ? nbt.getInt("RepeatIntervalSeconds") : 60;
 
-        // Reset runtime-only state
-        lastTriggeredArrivalMillis = -1L;
+        // Detect copied / cloned block
+        if (nbt.contains("SavedPosX") && nbt.contains("SavedPosY") && nbt.contains("SavedPosZ")) {
+            int savedX = nbt.getInt("SavedPosX");
+            int savedY = nbt.getInt("SavedPosY");
+            int savedZ = nbt.getInt("SavedPosZ");
+            if (savedX != pos.getX() || savedY != pos.getY() || savedZ != pos.getZ()) {
+                int dx = pos.getX() - savedX;
+                int dy = pos.getY() - savedY;
+                int dz = pos.getZ() - savedZ;
+                if (boundingBoxEnabled) {
+                    startX += dx;
+                    startY += dy;
+                    startZ += dz;
+                    endX += dx;
+                    endY += dy;
+                    endZ += dz;
+                }
+                long horizDistSq = (long) dx * dx + (long) dz * dz;
+                if (horizDistSq > COPY_CROSS_STATION_THRESHOLD_SQ) {
+                    selectedPlatformIds.clear();
+                }
+            }
+        }
+
+        registered = false;
+        resetRuntimeState();
     }
 
     @Override
@@ -666,184 +607,142 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         packetByteBuf.writeBlockPos(this.pos);
     }
 
-    @Override
-    public void markDirty() {
-        long currentTime = System.currentTimeMillis();
-        // Always mark the chunk as dirty so changes are persisted to disk
+    private void sendConfigPacket(ServerPlayerEntity player) {
+        AnnounceSendToClient.sendToClient(
+            player, pos, seconds, selectedPlatformIds, announcementEntries,
+            repeatEntries, soundVolume, soundRange, attenuationType, boundingBoxEnabled,
+            startX, startY, startZ, endX, endY, endZ, triggerMode, excludePlayersAbove, repeatIntervalSeconds
+        );
+    }
+
+    public void syncConfigToPlayers() {
         super.markDirty();
-        // Rate-limit only the world updates and network sync to avoid spam
         if (world != null && !world.isClient) {
-            if (currentTime - lastMarkDirtyTime >= MARK_DIRTY_INTERVAL) {
-                world.updateListeners(pos, world.getBlockState(pos), world.getBlockState(pos), Block.NOTIFY_ALL);
-                if (world.getServer() != null) {
-                    for (ServerPlayerEntity player : world.getServer().getPlayerManager().getPlayerList()) {
-                        AnnounceSendToClient.sendToClient(player, pos, seconds, selectedPlatformIds, announcementEntries,
-                            soundVolume, soundRange, attenuationType, boundingBoxEnabled,
-                            startX, startY, startZ, endX, endY, endZ, triggerMode, repeatMode, excludePlayersAbove);
-                    }
+            BlockState st = world.getBlockState(pos);
+            world.updateListeners(pos, st, st, Block.NOTIFY_ALL);
+            if (world instanceof ServerWorld serverWorld) {
+                for (ServerPlayerEntity player : serverWorld.getPlayers()) {
+                    sendConfigPacket(player);
                 }
-                lastMarkDirtyTime = currentTime;
             }
         }
     }
 
-    public List<AnnouncementEntry> getAnnouncementEntries() {
-        return new ArrayList<>(announcementEntries);
+    @Override
+    public void markDirty() {
+        super.markDirty();
+        if (world != null && !world.isClient) {
+            BlockState st = world.getBlockState(pos);
+            world.updateListeners(pos, st, st, Block.NOTIFY_ALL);
+        }
     }
 
-    public void setAnnouncementEntries(List<AnnouncementEntry> entries) {
-        if (!this.announcementEntries.equals(entries)) {
-            this.announcementEntries = new ArrayList<>(entries);
+    public void updateConfig(int seconds, List<Long> selectedPlatforms, List<AnnouncementEntry> entries,
+                             List<AnnouncementEntry> repeatEntries,
+                             float volume, int range, String attenuationType,
+                             boolean boundingBoxEnabled,
+                             int startX, int startY, int startZ,
+                             int endX, int endY, int endZ,
+                             String triggerMode, boolean excludePlayersAbove,
+                             int repeatIntervalSeconds) {
+        this.seconds = seconds;
+        this.selectedPlatformIds = new ArrayList<>(selectedPlatforms);
+        this.announcementEntries = new ArrayList<>(entries);
+        this.repeatEntries = new ArrayList<>(repeatEntries);
+        this.soundVolume = Math.max(0.1F, Math.min(3.0F, volume));
+        this.soundRange = Math.max(16, Math.min(128, range));
+        this.attenuationType = attenuationType != null ? attenuationType : "LINEAR";
+        this.boundingBoxEnabled = boundingBoxEnabled;
+        this.startX = startX;
+        this.startY = startY;
+        this.startZ = startZ;
+        this.endX = endX;
+        this.endY = endY;
+        this.endZ = endZ;
+        this.triggerMode = triggerMode != null ? triggerMode : "EXACT";
+        this.excludePlayersAbove = excludePlayersAbove;
+        this.repeatIntervalSeconds = Math.max(1, repeatIntervalSeconds);
+        this.triggeredTrains.clear();
+        this.syncConfigToPlayers();
+    }
+
+    // ========================================================================
+    // GETTERS & SETTERS
+    // ========================================================================
+
+    @Override
+    public Text getDisplayName() {
+        return Text.translatable(getCachedState().getBlock().getTranslationKey());
+    }
+
+    public List<Long> getSelectedPlatformIds() { return new ArrayList<>(selectedPlatformIds); }
+    public void setSelectedPlatformIds(List<Long> selectedPlatformIds) {
+        if (!this.selectedPlatformIds.equals(selectedPlatformIds)) {
+            this.selectedPlatformIds = new ArrayList<>(selectedPlatformIds);
+            triggeredTrains.clear();
             markDirty();
         }
     }
-    
-    // Legacy support method for backward compatibility
-    public String getSelectedJson() {
-        if (announcementEntries.isEmpty()) {
-            return "";
-        }
-        return announcementEntries.get(0).getJsonName();
+    public int getSeconds() { return seconds; }
+    public void setSeconds(int seconds) {
+        if (this.seconds != seconds) { this.seconds = seconds; markDirty(); }
     }
-
-    // Legacy support method for backward compatibility
+    public float getSoundVolume() { return soundVolume; }
+    public void setSoundVolume(float soundVolume) {
+        this.soundVolume = Math.max(0.1F, Math.min(3.0F, soundVolume));
+        markDirty();
+    }
+    public int getSoundRange() { return soundRange; }
+    public void setSoundRange(int soundRange) {
+        this.soundRange = Math.max(16, Math.min(128, soundRange));
+        markDirty();
+    }
+    public String getAttenuationType() { return attenuationType; }
+    public void setAttenuationType(String attenuationType) {
+        if (attenuationType != null && !this.attenuationType.equals(attenuationType)) {
+            this.attenuationType = attenuationType;
+            markDirty();
+        }
+    }
+    public int getStartX() { return startX; }
+    public void setStartX(int v) { if (startX != v) { startX = v; markDirty(); } }
+    public int getStartY() { return startY; }
+    public void setStartY(int v) { if (startY != v) { startY = v; markDirty(); } }
+    public int getStartZ() { return startZ; }
+    public void setStartZ(int v) { if (startZ != v) { startZ = v; markDirty(); } }
+    public int getEndX() { return endX; }
+    public void setEndX(int v) { if (endX != v) { endX = v; markDirty(); } }
+    public int getEndY() { return endY; }
+    public void setEndY(int v) { if (endY != v) { endY = v; markDirty(); } }
+    public int getEndZ() { return endZ; }
+    public void setEndZ(int v) { if (endZ != v) { endZ = v; markDirty(); } }
+    public boolean isBoundingBoxEnabled() { return boundingBoxEnabled; }
+    public void setBoundingBoxEnabled(boolean v) { if (boundingBoxEnabled != v) { boundingBoxEnabled = v; markDirty(); } }
+    public String getTriggerMode() { return triggerMode; }
+    public void setTriggerMode(String v) { if (v != null && !v.equals(triggerMode)) { triggerMode = v; markDirty(); } }
+    public boolean hasRepeatEntries() { return !repeatEntries.isEmpty(); }
+    public List<AnnouncementEntry> getRepeatEntries() { return new ArrayList<>(repeatEntries); }
+    public void setRepeatEntries(List<AnnouncementEntry> entries) {
+        if (!repeatEntries.equals(entries)) { repeatEntries = new ArrayList<>(entries); markDirty(); }
+    }
+    public boolean isExcludePlayersAbove() { return excludePlayersAbove; }
+    public void setExcludePlayersAbove(boolean v) { if (excludePlayersAbove != v) { excludePlayersAbove = v; markDirty(); } }
+    public int getRepeatIntervalSeconds() { return repeatIntervalSeconds; }
+    public void setRepeatIntervalSeconds(int v) { if (repeatIntervalSeconds != v) { repeatIntervalSeconds = Math.max(1, v); markDirty(); } }
+    public List<AnnouncementEntry> getAnnouncementEntries() { return new ArrayList<>(announcementEntries); }
+    public void setAnnouncementEntries(List<AnnouncementEntry> entries) {
+        if (!announcementEntries.equals(entries)) { announcementEntries = new ArrayList<>(entries); markDirty(); }
+    }
+    public String getSelectedJson() {
+        return announcementEntries.isEmpty() ? "" : announcementEntries.get(0).getJsonName();
+    }
     public void setSelectedJson(String json) {
         announcementEntries.clear();
         if (json != null && !json.trim().isEmpty()) {
             announcementEntries.add(new AnnouncementEntry(json, 0));
         }
-            markDirty();
+        markDirty();
     }
-
-    public void sync() {
-        if (world != null && !world.isClient) {
-            world.updateListeners(pos, getCachedState(), getCachedState(), Block.NOTIFY_ALL);
-        }
-    }
-
-    public World getWorld() {
-        return world;
-    }
-
-    private String getDestination(List<Long> selectedPlatforms) {
-        if (selectedPlatforms.isEmpty()) {
-
-            return "destination_not_found";
-        }
-        RailwayData railwayData = AnnounceTile.getRailwayData(world);
-        if (railwayData == null) return "railwaydata_unknown";
-        final ScheduleEntry next = getNextScheduleEntry(railwayData, selectedPlatforms);
-        if (next == null) return "schedules_unknown";
-        final Route route = railwayData.dataCache.routeIdMap.get(next.routeId);
-        if (route == null) return "route_unknown";
-
-            // Prefer custom destination relative to current station index
-            String customDest = route.getDestination(Math.min(next.currentStationIndex, route.platformIds.size() - 1));
-            if (customDest != null && !customDest.isEmpty()) {
-                int lastPipeIndex = customDest.lastIndexOf('|');
-                return (lastPipeIndex != -1 && lastPipeIndex < customDest.length() - 1
-                        ? customDest.substring(lastPipeIndex + 1)
-                        : customDest).toLowerCase().trim();
-            }
-
-            // Fallback: use the last platform's station name
-            String finalDestination = null;
-            long lastPlatformId = route.getLastPlatformId();
-            Platform lastPlatform = railwayData.dataCache.platformIdMap.get(lastPlatformId);
-            Station lastStation = railwayData.dataCache.platformIdToStation.get(lastPlatformId);
-            if (lastPlatform != null && lastStation != null) {
-                finalDestination = lastStation.name;
-            }
-            if (finalDestination != null) {
-                int lastPipeIndex = finalDestination.lastIndexOf('|');
-                String result;
-                if (lastPipeIndex != -1 && lastPipeIndex < finalDestination.length() - 1) {
-                    result = finalDestination.substring(lastPipeIndex + 1).toLowerCase().trim();
-                } else {
-                    result = finalDestination.toLowerCase().trim();
-                }
-                return result;
-            } else {
-                return "destination_unknown";
-            }
-        
-    }
-
-    private String getRouteType(List<Long> selectedPlatforms) {
-        if (selectedPlatforms.isEmpty()) {
-
-            return "route_type_not_found";
-        }
-        RailwayData railwayData = RailwayData.getInstance(world);
-        if (railwayData == null) {
-            return "railwaydata_unknown";
-        }
-        final ScheduleEntry next = getNextScheduleEntry(railwayData, selectedPlatforms);
-        if (next == null) return "schedules_unknown";
-        final Route route = railwayData.dataCache.routeIdMap.get(next.routeId);
-        if (route != null) {
-                // Prefer explicit routeType first
-                if (route.routeType != null) {
-                    switch (route.routeType) {
-                        case LIGHT_RAIL:
-                            // Use light rail route number if available; else generic label
-                            if (route.lightRailRouteNumber != null && !route.lightRailRouteNumber.isEmpty()) {
-                                int lastPipeIndex = route.lightRailRouteNumber.lastIndexOf('|');
-                                String code = (lastPipeIndex != -1 && lastPipeIndex < route.lightRailRouteNumber.length() - 1)
-                                        ? route.lightRailRouteNumber.substring(lastPipeIndex + 1)
-                                        : route.lightRailRouteNumber;
-                                return code.toLowerCase().trim();
-                            } else {
-                                return "light_rail";
-                            }
-                        case HIGH_SPEED:
-                            return "high_speed";
-                        case NORMAL:
-                        default:
-                            // For normal routes, return blank type
-                            return "";
-                    }
-                }
-
-                // Fallback: try to use lightRailRouteNumber if set
-                if (route.lightRailRouteNumber != null && !route.lightRailRouteNumber.isEmpty()) {
-                    int lastPipeIndex = route.lightRailRouteNumber.lastIndexOf('|');
-                    String result;
-                    if (lastPipeIndex != -1 && lastPipeIndex < route.lightRailRouteNumber.length() - 1) {
-                        result = route.lightRailRouteNumber.substring(lastPipeIndex + 1).toLowerCase().trim();
-                    } else {
-                        result = route.lightRailRouteNumber.toLowerCase().trim();
-                    }
-                    return result;
-                }
-        }
-        return "route_type_unknown";
-    }
-
-    private String[] getNextArrivalHhMm(World world, List<Long> selectedPlatforms) {
-        String[] result = new String[]{"00", "00"};
-        if (world == null || selectedPlatforms == null || selectedPlatforms.isEmpty()) {
-            return result;
-        }
-        RailwayData railwayData = RailwayData.getInstance(world);
-        if (railwayData == null) {
-            return result;
-        }
-        final ScheduleEntry next = getNextScheduleEntry(railwayData, selectedPlatforms);
-        if (next == null) return result;
-        
-        // Calculate departure time (arrival + dwell)
-        long departureMillis = next.arrivalMillis;
-        if (!selectedPlatforms.isEmpty()) {
-            mtr.data.Platform platform = railwayData.dataCache.platformIdMap.get(selectedPlatforms.get(0));
-            if (platform != null) {
-                // dwellTime is in seconds, convert to milliseconds
-                departureMillis = next.arrivalMillis + (platform.getDwellTime() * 1000L);
-            }
-        }
-        java.time.ZonedDateTime zdt = java.time.Instant.ofEpochMilli(departureMillis).atZone(java.time.ZoneId.systemDefault());
-        String hh = String.format("%02d", zdt.getHour());
-        String mm = String.format("%02d", zdt.getMinute());
-        return new String[]{hh, mm};
-    }
+    public void sync() { syncConfigToPlayers(); }
+    public World getWorld() { return world; }
 }

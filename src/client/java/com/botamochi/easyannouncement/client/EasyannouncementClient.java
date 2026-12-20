@@ -7,10 +7,12 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.blockrenderlayer.v1.BlockRenderLayerMap;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.render.RenderLayer;
 import net.fabricmc.fabric.api.client.screenhandler.v1.ScreenRegistry;
 import net.minecraft.text.Text;
+import net.minecraft.util.math.MathHelper;
 
 public class EasyannouncementClient implements ClientModInitializer {
     
@@ -24,6 +26,8 @@ public class EasyannouncementClient implements ClientModInitializer {
         ScreenRegistry.register(EAScreenHandlers.MAIN_SCREEN_HANDLER, MainScreen::new);
         ClientNetworkHandler.register();
         AnnounceReceiveFromServer.register();
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) ->
+                AnnounceReceiveFromServer.stopAllAnnouncements());
         
         // Register client commands
         registerCommands();
@@ -36,9 +40,9 @@ public class EasyannouncementClient implements ClientModInitializer {
                 .executes(context -> {
                     MinecraftClient client = MinecraftClient.getInstance();
                     if (client.player != null) {
-                        int x = (int) client.player.getX();
-                        int y = (int) client.player.getY();
-                        int z = (int) client.player.getZ();
+                        int x = MathHelper.floor(client.player.getX());
+                        int y = MathHelper.floor(client.player.getY());
+                        int z = MathHelper.floor(client.player.getZ());
                         firstPosition = new int[]{x, y, z};
                         client.player.sendMessage(Text.literal("§aFirst position set: §f" + x + ", " + y + ", " + z), true);
                         
@@ -56,9 +60,9 @@ public class EasyannouncementClient implements ClientModInitializer {
                 .executes(context -> {
                     MinecraftClient client = MinecraftClient.getInstance();
                     if (client.player != null) {
-                        int x = (int) client.player.getX();
-                        int y = (int) client.player.getY();
-                        int z = (int) client.player.getZ();
+                        int x = MathHelper.floor(client.player.getX());
+                        int y = MathHelper.floor(client.player.getY());
+                        int z = MathHelper.floor(client.player.getZ());
                         secondPosition = new int[]{x, y, z};
                         client.player.sendMessage(Text.literal("§aSecond position set: §f" + x + ", " + y + ", " + z), true);
                         

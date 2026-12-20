@@ -24,6 +24,7 @@ import java.util.HashSet;
 import java.util.List;
 
 public class PlatformSelectionScreen extends Screen {
+    private final Screen parent;
     private final BlockPos blockPos;
     private List<Platform> platforms;
     private HashSet<Long> selectedPlatforms;
@@ -39,7 +40,12 @@ public class PlatformSelectionScreen extends Screen {
     private String stationName = "";
 
     public PlatformSelectionScreen(BlockPos blockPos, List<Long> selectedPlatforms) {
+        this(null, blockPos, selectedPlatforms);
+    }
+
+    public PlatformSelectionScreen(Screen parent, BlockPos blockPos, List<Long> selectedPlatforms) {
         super(Text.translatable("gui.easyannouncement.platform_selection"));
+        this.parent = parent;
         this.blockPos = blockPos;
         this.selectedPlatforms = new HashSet<>(selectedPlatforms); // 初期化
         this.platforms = getPlatforms();
@@ -106,9 +112,14 @@ public class PlatformSelectionScreen extends Screen {
         // スクロールボタンの追加
         addScrollButtons(x, yStart, yOffset);
 
-        // 保存ボタン
-        this.addDrawableChild(new ButtonWidget(x, yStart + (VISIBLE_BUTTONS + 1) * yOffset, BUTTON_WIDTH, BUTTON_HEIGHT, Text.translatable("gui.easyannouncement.save"), button -> {
+        // 保存 / キャンセルボタン
+        int halfWidth = (BUTTON_WIDTH - 6) / 2;
+        int actionY = yStart + (VISIBLE_BUTTONS + 1) * yOffset;
+        this.addDrawableChild(new ButtonWidget(x, actionY, halfWidth, BUTTON_HEIGHT, Text.translatable("gui.easyannouncement.save"), button -> {
             saveSelectionAndClose();
+        }));
+        this.addDrawableChild(new ButtonWidget(x + halfWidth + 6, actionY, halfWidth, BUTTON_HEIGHT, Text.translatable("gui.easyannouncement.cancel"), button -> {
+            close();
         }));
     }
 
@@ -135,98 +146,19 @@ public class PlatformSelectionScreen extends Screen {
         if (world != null) {
             BlockEntity blockEntity = world.getBlockEntity(blockPos);
             if (blockEntity instanceof AnnounceTile announceTile) {
-                try {
-                    int seconds = announceTile.getSeconds(); // AnnounceTileから秒数を取得
-                    announceTile.setSeconds(seconds); // 秒数をAnnounceTileに設定
-                    announceTile.setSelectedPlatformIds(new ArrayList<>(selectedPlatforms)); // プラットフォームIDを設定
-                    List<AnnouncementEntry> entries = announceTile.getAnnouncementEntries(); // 複数エントリを取得
-                    sendUpdatePacket(blockPos, seconds, selectedPlatforms, entries); // サーバーに送信
-                } catch (NumberFormatException e) {
-                    sendUpdatePacket(announceTile.getPos(), 0, selectedPlatforms, announceTile.getAnnouncementEntries());
-                }
+                announceTile.setSelectedPlatformIds(new ArrayList<>(selectedPlatforms));
+                announceTile.markDirty();
+                MainScreen.sendFullConfigPacket(announceTile);
             }
         }
-        this.client.setScreen(null);  // Saveが完了したら画面を閉じる
+        close();
     }
 
-    private void sendUpdatePacket(BlockPos pos, int seconds, HashSet<Long> selectedPlatforms, List<AnnouncementEntry> entries) {
-        if (MinecraftClient.getInstance().player == null) {
-            return;
+    @Override
+    public void close() {
+        if (this.client != null) {
+            this.client.setScreen(parent);
         }
-
-        // サーバーにパケットを送信
-        PacketByteBuf buf = PacketByteBufs.create();
-        buf.writeBlockPos(pos);
-        buf.writeInt(seconds);  // 秒数を送信
-        buf.writeLongArray(selectedPlatforms.stream().mapToLong(Long::longValue).toArray());  // 選択したプラットフォームを送信
-        
-        // Write announcement entries in the expected format
-        if (entries != null && !entries.isEmpty()) {
-            buf.writeInt(entries.size());
-            for (AnnouncementEntry entry : entries) {
-                buf.writeString(entry.getJsonName());
-                buf.writeInt(entry.getDelaySeconds());
-            }
-        } else {
-            buf.writeInt(0); // No entries
-        }
-        
-        // Write sound configuration (defaults)
-        float volume = 2.0F;
-        int range = 64;
-        String attenuationType = "LINEAR";
-        boolean boundingBoxEnabled = false;
-        int startX = -100, startY = -64, startZ = -100, endX = 100, endY = 320, endZ = 100;
-
-        // Use current tile configuration if available
-        if (MinecraftClient.getInstance().world != null &&
-            MinecraftClient.getInstance().world.getBlockEntity(pos) instanceof AnnounceTile tile) {
-            volume = tile.getSoundVolume();
-            range = tile.getSoundRange();
-            attenuationType = tile.getAttenuationType();
-            boundingBoxEnabled = tile.isBoundingBoxEnabled();
-            startX = tile.getStartX();
-            startY = tile.getStartY();
-            startZ = tile.getStartZ();
-            endX = tile.getEndX();
-            endY = tile.getEndY();
-            endZ = tile.getEndZ();
-        }
-
-        // Write sound configuration
-        buf.writeFloat(volume);
-        buf.writeInt(range);
-        buf.writeString(attenuationType);
-
-        // Write bounding box enabled flag and coordinates in expected order
-        buf.writeBoolean(boundingBoxEnabled);
-        buf.writeInt(startX);
-        buf.writeInt(startY);
-        buf.writeInt(startZ);
-        buf.writeInt(endX);
-        buf.writeInt(endY);
-        buf.writeInt(endZ);
-        
-        // Write trigger mode last (optional older server compatibility)
-        String triggerMode = "EXACT";
-        boolean repeatMode = false;
-        boolean excludePlayersAbove = false;
-        if (MinecraftClient.getInstance().world != null &&
-            MinecraftClient.getInstance().world.getBlockEntity(pos) instanceof AnnounceTile tile2) {
-            triggerMode = tile2.getTriggerMode();
-            repeatMode = tile2.isRepeatMode();
-            excludePlayersAbove = tile2.isExcludePlayersAbove();
-        }
-        buf.writeString(triggerMode);
-
-        // Write repeat mode (optional for older servers)
-        buf.writeBoolean(repeatMode);
-
-        // Write exclude players above setting (optional for older servers)
-        buf.writeBoolean(excludePlayersAbove);
-
-        // サーバーに送信
-        ClientPlayNetworking.send(AnnounceSendToClient.ID, buf); // IDの変更
     }
 
     /**

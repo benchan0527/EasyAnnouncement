@@ -41,6 +41,14 @@ dependencies {
     modImplementation "curse.maven:minecraft-transit-railway-266707:4505539"
 
     modImplementation "net.fabricmc.fabric-api:fabric-networking-api-v1:1.0.0+fabric.46cd4c4a"
+
+    testImplementation sourceSets.client.output
+    testImplementation "org.junit.jupiter:junit-jupiter:5.10.2"
+    testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+}
+
+test {
+    useJUnitPlatform()
 }
 
 processResources {

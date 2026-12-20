@@ -31,18 +31,34 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class Easyannouncement implements ModInitializer {
 
-    public static String MOD_ID = "easyannouncement";
+    public static final String MOD_ID = "easyannouncement";
     public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
-    // AnnounceTileが設置されている場所を追跡するセット
-    private static final Set<BlockPos> announceTilePositions = new HashSet<>();
-    private static AnnounceTilePositionsSavedData savedData;
+    // Tile positions stored per-world in SavedData, keyed by world
+    private static final Map<World, AnnounceTilePositionsSavedData> savedDataCache = new ConcurrentHashMap<>();
 
     public static Block EA_BLOCK = new AnnounceBlock(FabricBlockSettings.of(Material.GLASS).strength(6.0f, 6.0f).mapColor(MapColor.WHITE_GRAY).nonOpaque());
     public static BlockItem EA_BLOCKITEM = new BlockItem(EA_BLOCK, new Item.Settings().group(EATab.EA));
     private MinecraftServer server;
+
+    /**
+     * Register a tile position. Always uses savedDataCache with proper null handling.
+     * If savedData hasn't been created yet for this world (e.g. world loaded before
+     * ServerWorldEvents.LOAD fired), creates it on-demand to avoid race conditions.
+     */
+    public static void registerAnnounceTilePosition(AnnounceTile tile) {
+        World world = tile.getWorld();
+        if (world == null || world.isClient) return;
+        if (!(world instanceof ServerWorld)) return;
+        ServerWorld sw = (ServerWorld) world;
+        AnnounceTilePositionsSavedData data = savedDataCache.computeIfAbsent(world,
+            w -> AnnounceTilePositionsSavedData.createAndLoad((ServerWorld) w));
+        data.addPosition(tile.getPos());
+        LOGGER.info("[EasyAnnouncement] Registered AnnounceTile at {} in world {}", tile.getPos(), world.getRegistryKey().getValue());
+    }
 
     @Override
     public void onInitialize() {
@@ -56,6 +72,9 @@ public class Easyannouncement implements ModInitializer {
         //スクリーンハンドラーの登録
         EAScreenHandlers.register();
 
+        // Register default sound events (previously never called!)
+        EASounds.register();
+
         // イベントリスナーの登録
         PlatformSelectionEvent.EVENT.register(new AnnouncePlatformSelectionListener());
 
@@ -65,23 +84,12 @@ public class Easyannouncement implements ModInitializer {
 
         ServerWorldEvents.LOAD.register((server, world) -> {
             if (!world.isClient()) {
-                savedData = AnnounceTilePositionsSavedData.createAndLoad((ServerWorld) world);
+                savedDataCache.computeIfAbsent(world,
+                    w -> AnnounceTilePositionsSavedData.createAndLoad((ServerWorld) w));
             }
         });
-
-        ServerTickEvents.END_SERVER_TICK.register(server -> {
-            for (World world : server.getWorlds()) {
-                if (!world.isClient() && savedData != null) {
-                    for (BlockPos pos : new ArrayList<>(savedData.getPositions())) {
-                        BlockEntity blockEntity = world.getBlockEntity(pos);
-                        if (blockEntity instanceof AnnounceTile) {
-                            AnnounceTile announceTile = (AnnounceTile) blockEntity;
-                            AnnounceTile.tick(world, pos, world.getBlockState(pos), announceTile);
-                        }
-                    }
-                }
-            }
-        });
+        ServerWorldEvents.UNLOAD.register((server, world) -> savedDataCache.remove(world));
+        ServerLifecycleEvents.SERVER_STOPPED.register(server -> savedDataCache.clear());
     }
 
     public static Identifier id(String path) {
@@ -95,16 +103,17 @@ public class Easyannouncement implements ModInitializer {
         }
     }
 
-    // AnnounceTileが設置される際に呼び出されるメソッド
+    // Legacy: register without world context (only for downward compatibility, prefer AnnounceTile-based registration)
     public static void registerAnnounceTilePosition(BlockPos pos) {
-        if (savedData != null) {
-            savedData.addPosition(pos);
-        }
+        // No longer functional - use registerAnnounceTilePosition(AnnounceTile) instead
     }
 
-    public static void unregisterAnnounceTilePosition(BlockPos pos) {
-        if (savedData != null) {
-            savedData.removePosition(pos);
+    public static void unregisterAnnounceTilePosition(World world, BlockPos pos) {
+        if (world == null || world.isClient) return;
+        AnnounceTilePositionsSavedData data = savedDataCache.get(world);
+        if (data != null) {
+            data.removePosition(pos);
+            LOGGER.info("[EasyAnnouncement] Unregistered AnnounceTile at {}", pos);
         }
     }
 }

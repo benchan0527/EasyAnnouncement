@@ -280,13 +280,12 @@ public class JsonSelectionScreen extends Screen {
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
         if (filteredJsonFiles.size() > maxVisibleItems && button == 0) {
-            int[] panelDims = calculatePanelDimensions();
-            int panelX = panelDims[0];
-            int panelY = panelDims[1];
-            int panelWidth = panelDims[2];
-            int listStartY = panelY + 100;
-            int spacing = 28;
-            int trackX = panelX + panelWidth - 10;
+            int buttonWidth = 200;
+            int x = this.width / 2 - buttonWidth / 2;
+            int yStart = Math.max(20, this.height / 4);
+            int listStartY = yStart + 40;
+            int spacing = 35;
+            int trackX = x + buttonWidth + 6;
             int trackTop = listStartY;
             int trackHeight = maxVisibleItems * spacing - 4;
             if (mouseX >= trackX && mouseX <= trackX + 4 && mouseY >= trackTop && mouseY <= trackTop + trackHeight) {

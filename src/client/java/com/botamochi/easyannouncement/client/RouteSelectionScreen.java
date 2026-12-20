@@ -20,6 +20,7 @@ import net.minecraft.world.World;
 import java.util.*;
 
 public class RouteSelectionScreen extends Screen {
+	private final Screen parent;
 	private final BlockPos blockPos;
 	private final Set<Integer> availableRouteColors = new HashSet<>();
 	private final Map<Integer, String> routeColorToName = new HashMap<>();
@@ -34,7 +35,12 @@ public class RouteSelectionScreen extends Screen {
 	private static final int BUTTON_WIDTH = 220;
 
 	public RouteSelectionScreen(BlockPos blockPos, List<Long> preselectedPlatformIds) {
+		this(null, blockPos, preselectedPlatformIds);
+	}
+
+	public RouteSelectionScreen(Screen parent, BlockPos blockPos, List<Long> preselectedPlatformIds) {
 		super(Text.translatable("gui.easyannouncement.route_selection"));
+		this.parent = parent;
 		this.blockPos = blockPos;
 		this.preselectedPlatformIds = preselectedPlatformIds != null ? new ArrayList<>(preselectedPlatformIds) : new ArrayList<>();
 		loadStationData();
@@ -113,8 +119,13 @@ public class RouteSelectionScreen extends Screen {
 
 		addScrollButtons(x, yStart, yOffset, colorList.size());
 
-		this.addDrawableChild(new ButtonWidget(x, yStart + (VISIBLE_BUTTONS + 1) * yOffset, BUTTON_WIDTH, BUTTON_HEIGHT, Text.translatable("gui.easyannouncement.save"), button -> {
+		int halfWidth = (BUTTON_WIDTH - 6) / 2;
+		int actionY = yStart + (VISIBLE_BUTTONS + 1) * yOffset;
+		this.addDrawableChild(new ButtonWidget(x, actionY, halfWidth, BUTTON_HEIGHT, Text.translatable("gui.easyannouncement.save"), button -> {
 			saveSelectionAndClose();
+		}));
+		this.addDrawableChild(new ButtonWidget(x + halfWidth + 6, actionY, halfWidth, BUTTON_HEIGHT, Text.translatable("gui.easyannouncement.cancel"), button -> {
+			close();
 		}));
 	}
 
@@ -138,13 +149,9 @@ public class RouteSelectionScreen extends Screen {
 		if (world != null) {
 			BlockEntity blockEntity = world.getBlockEntity(blockPos);
 			if (blockEntity instanceof AnnounceTile announceTile) {
-				// Build the platform list according to selected routes, but keep any explicitly preselected platforms
 				Set<Long> platformIds = new HashSet<>();
 
-				if (selectedRouteColors.isEmpty()) {
-					// No new route chosen: keep the platforms the player already selected
-					platformIds.addAll(preselectedPlatformIds);
-				} else {
+				if (!selectedRouteColors.isEmpty()) {
 					for (Platform platform : platformsAtStation) {
 						List<ClientCache.PlatformRouteDetails> prds = ClientData.DATA_CACHE.requestPlatformIdToRoutes(platform.id);
 						boolean servedBySelectedRoute = prds.stream().anyMatch(prd -> selectedRouteColors.contains(prd.routeColor));
@@ -152,39 +159,24 @@ public class RouteSelectionScreen extends Screen {
 							platformIds.add(platform.id);
 						}
 					}
-					// If the player had narrowed down specific platforms earlier, intersect to avoid pulling in every platform on the same line
 					if (preselectedPlatformIds != null && !preselectedPlatformIds.isEmpty()) {
 						platformIds.retainAll(preselectedPlatformIds);
-						if (platformIds.isEmpty()) {
-							// Fallback so we never wipe the selection when the intersection is empty
-							platformIds.addAll(preselectedPlatformIds);
-						}
 					}
 				}
 
 				announceTile.setSelectedPlatformIds(new ArrayList<>(platformIds));
-				int seconds = announceTile.getSeconds();
-				var entries = announceTile.getAnnouncementEntries();
-				PacketByteBuf buf = PacketByteBufs.create();
-				buf.writeBlockPos(blockPos);
-				buf.writeInt(seconds);
-				buf.writeLongArray(platformIds.stream().mapToLong(Long::longValue).toArray());
-				buf.writeInt(entries.size());
-				entries.forEach(e -> { buf.writeString(e.getJsonName()); buf.writeInt(e.getDelaySeconds()); });
-				buf.writeFloat(announceTile.getSoundVolume());
-				buf.writeInt(announceTile.getSoundRange());
-				buf.writeString(announceTile.getAttenuationType());
-				buf.writeBoolean(announceTile.isBoundingBoxEnabled());
-				buf.writeInt(announceTile.getStartX());
-				buf.writeInt(announceTile.getStartY());
-				buf.writeInt(announceTile.getStartZ());
-				buf.writeInt(announceTile.getEndX());
-				buf.writeInt(announceTile.getEndY());
-				buf.writeInt(announceTile.getEndZ());
-				ClientPlayNetworking.send(com.botamochi.easyannouncement.network.AnnounceSendToClient.ID, buf);
+				announceTile.markDirty();
+				MainScreen.sendFullConfigPacket(announceTile);
 			}
 		}
-		this.client.setScreen(null);
+		close();
+	}
+
+	@Override
+	public void close() {
+		if (this.client != null) {
+			this.client.setScreen(parent);
+		}
 	}
 
 	@Override

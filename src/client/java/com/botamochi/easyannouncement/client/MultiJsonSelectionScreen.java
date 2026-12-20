@@ -35,6 +35,8 @@ import java.util.stream.Collectors;
 public class MultiJsonSelectionScreen extends Screen {
     private final AnnounceTile announceTile;
     private final Screen parent;
+    private final Text screenTitle;
+    private final Callback callback;
     private List<AnnouncementEntry> workingEntries;
     private List<String> availableJsonFiles;
     private List<ButtonWidget> entryButtons;
@@ -44,7 +46,11 @@ public class MultiJsonSelectionScreen extends Screen {
     private ButtonWidget cancelButton;
     private boolean draggingScrollbar = false;
     private int scrollOffset = 0;
-    private final int maxVisibleEntries = 5; // Reduced for better spacing
+    private final int maxVisibleEntries = 5;
+
+    public interface Callback {
+        void onSave(List<AnnouncementEntry> entries);
+    }
 
     // Color scheme for modern look
     private static final int BACKGROUND_COLOR = 0x88000000; // Semi-transparent dark
@@ -71,23 +77,28 @@ public class MultiJsonSelectionScreen extends Screen {
         return new int[]{panelX, panelY, panelWidth, panelHeight};
     }
 
-    public MultiJsonSelectionScreen(AnnounceTile announceTile, Screen parent) {
+    public MultiJsonSelectionScreen(AnnounceTile announceTile, Screen parent, List<AnnouncementEntry> entries, Text screenTitle, Callback callback) {
         super(Text.translatable("gui.easyannouncement.multi_json_selection"));
         this.announceTile = announceTile;
         this.parent = parent;
+        this.screenTitle = screenTitle;
+        this.callback = callback;
         this.workingEntries = new ArrayList<>();
-        
-        // Copy current entries from tile
-        for (AnnouncementEntry entry : announceTile.getAnnouncementEntries()) {
+
+        for (AnnouncementEntry entry : entries) {
             this.workingEntries.add(entry.copy());
         }
-        
-        // Ensure at least one empty entry for adding new ones
+
         if (workingEntries.isEmpty()) {
             workingEntries.add(new AnnouncementEntry("", 0));
         }
-        
+
         loadAvailableJsonFiles();
+    }
+
+    // Legacy constructor for backward compatibility
+    public MultiJsonSelectionScreen(AnnounceTile announceTile, Screen parent) {
+        this(announceTile, parent, new ArrayList<>(), Text.translatable("gui.easyannouncement.multi_json_selection"), null);
     }
 
     private void loadAvailableJsonFiles() {
@@ -135,6 +146,22 @@ public class MultiJsonSelectionScreen extends Screen {
                             }
                         }
                     }
+                    
+                    // Step 3: Load JSON sequence files from sounds folder across all namespaces
+                    for (Identifier id : rm.findResources("sounds", path -> {
+                        String pathStr = path.getPath().toLowerCase();
+                        return pathStr.endsWith(".json") && !pathStr.equals("sounds.json");
+                    }).keySet()) {
+                        if (ns.equals(id.getNamespace())) {
+                            String path = id.getPath();
+                            String jsonName = path.replace("sounds/", "").replace(".json", "");
+                            String namespaced = ns + ":" + jsonName;
+
+                            if (!availableJsonFiles.contains(namespaced)) {
+                                availableJsonFiles.add(namespaced);
+                            }
+                        }
+                    }
                 } catch (Exception nsError) {
                     // Silently ignore errors for individual namespaces
                 }
@@ -146,7 +173,7 @@ public class MultiJsonSelectionScreen extends Screen {
         // Sort the list for better organization
         availableJsonFiles.sort(String::compareToIgnoreCase);
         
-        System.out.println("[EasyAnnouncement] Loaded " + availableJsonFiles.size() + " sounds from sounds.json");
+        System.out.println("[EasyAnnouncement] Loaded " + availableJsonFiles.size() + " sounds/JSONs from sounds.json and sounds folder");
     }
     
     /**
@@ -326,19 +353,20 @@ public class MultiJsonSelectionScreen extends Screen {
         addDrawableChild(removeButton);
     }
         
-        // Bottom controls centered to match MainScreen
-        int bottomStartY = panelY + panelHeight - 80;
+        // Bottom controls kept within viewport bounds
+        int bottomStartY = Math.min(this.height - 52, panelY + panelHeight - 54);
         addButton = new ButtonWidget(centerX, bottomStartY, buttonWidth, buttonHeight,
             Text.translatable("gui.easyannouncement.add_entry"),
             button -> addNewEntry());
         addDrawableChild(addButton);
 
-        saveButton = new ButtonWidget(centerX, bottomStartY + 40, buttonWidth, buttonHeight,
+        int halfWidth = (buttonWidth - 6) / 2;
+        saveButton = new ButtonWidget(centerX, bottomStartY + 26, halfWidth, buttonHeight,
             Text.translatable("gui.easyannouncement.save"),
             button -> saveAndClose());
         addDrawableChild(saveButton);
 
-        cancelButton = new ButtonWidget(centerX, bottomStartY + 80, buttonWidth, buttonHeight,
+        cancelButton = new ButtonWidget(centerX + halfWidth + 6, bottomStartY + 26, halfWidth, buttonHeight,
             Text.translatable("gui.easyannouncement.cancel"),
             button -> close());
         addDrawableChild(cancelButton);
@@ -428,15 +456,14 @@ public class MultiJsonSelectionScreen extends Screen {
     }
 
     private void saveAndClose() {
-        // Filter out empty entries
         List<AnnouncementEntry> validEntries = workingEntries.stream()
             .filter(entry -> !entry.isEmpty())
             .collect(Collectors.toList());
-        
-        // Update the tile with the new entries
-        announceTile.setAnnouncementEntries(validEntries);
-        announceTile.markDirty();
-        
+
+        if (callback != null) {
+            callback.onSave(validEntries);
+        }
+
         close();
     }
 
@@ -458,7 +485,8 @@ public class MultiJsonSelectionScreen extends Screen {
         int panelHeight = panelDims[3];
         
         // Title with modern styling
-        drawCenteredText(matrices, textRenderer, title, width / 2, panelY + 12, 0xFFFFFFFF);
+        Text displayTitle = screenTitle != null ? screenTitle : title;
+        drawCenteredText(matrices, textRenderer, displayTitle, width / 2, panelY + 12, 0xFFFFFFFF);
         
         // Add labels for better understanding
         String jsonLabel = Text.translatable("gui.easyannouncement.json_files").getString();
