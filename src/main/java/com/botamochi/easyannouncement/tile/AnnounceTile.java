@@ -427,11 +427,16 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         return info;
     }
 
-    private static String extractAfterLastPipe(String raw) {
+    public static String extractAfterLastPipe(String raw) {
         if (raw == null || raw.isEmpty()) return "";
-        int lastPipe = raw.lastIndexOf('|');
-        String sub = (lastPipe != -1 && lastPipe < raw.length() - 1) ? raw.substring(lastPipe + 1) : raw;
-        return sub.toLowerCase().trim();
+        int doublePipe = raw.indexOf("||");
+        String base = doublePipe >= 0 ? raw.substring(0, doublePipe) : raw;
+        while (base.endsWith("|")) {
+            base = base.substring(0, base.length() - 1);
+        }
+        int lastPipe = base.lastIndexOf('|');
+        String sub = (lastPipe != -1 && lastPipe < base.length() - 1) ? base.substring(lastPipe + 1) : base;
+        return sub.toLowerCase(java.util.Locale.ENGLISH).trim();
     }
 
     private ChosenSchedule getNextScheduleEntryWithPlatform(RailwayData railwayData, List<Long> platformIds) {
@@ -548,9 +553,14 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
             announcementEntries.add(new AnnouncementEntry("station_bell", 0));
         }
 
-        soundVolume = nbt.contains("SoundVolume") ? nbt.getFloat("SoundVolume") : 2.0F;
-        soundRange = nbt.contains("SoundRange") ? nbt.getInt("SoundRange") : 64;
-        attenuationType = nbt.contains("AttenuationType") ? nbt.getString("AttenuationType") : "LINEAR";
+        float loadedVolume = nbt.contains("SoundVolume") ? nbt.getFloat("SoundVolume") : 2.0F;
+        soundVolume = (!Float.isFinite(loadedVolume) || loadedVolume <= 0.0F)
+            ? 2.0F
+            : Math.max(0.1F, Math.min(3.0F, loadedVolume));
+        int loadedRange = nbt.contains("SoundRange") ? nbt.getInt("SoundRange") : 64;
+        soundRange = loadedRange <= 0 ? 64 : Math.max(16, Math.min(128, loadedRange));
+        String loadedAtten = nbt.contains("AttenuationType") ? nbt.getString("AttenuationType") : "LINEAR";
+        attenuationType = ("LINEAR".equals(loadedAtten) || "NONE".equals(loadedAtten)) ? loadedAtten : "LINEAR";
         boundingBoxEnabled = nbt.contains("BoundingBoxEnabled") && nbt.getBoolean("BoundingBoxEnabled");
         startX = nbt.contains("StartX") ? nbt.getInt("StartX") : -100;
         startY = nbt.contains("StartY") ? nbt.getInt("StartY") : -64;
@@ -558,7 +568,8 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         endX = nbt.contains("EndX") ? nbt.getInt("EndX") : 100;
         endY = nbt.contains("EndY") ? nbt.getInt("EndY") : 320;
         endZ = nbt.contains("EndZ") ? nbt.getInt("EndZ") : 100;
-        triggerMode = nbt.contains("TriggerMode") ? nbt.getString("TriggerMode") : "EXACT";
+        String loadedTriggerMode = nbt.contains("TriggerMode") ? nbt.getString("TriggerMode") : "EXACT";
+        triggerMode = (loadedTriggerMode == null || loadedTriggerMode.trim().isEmpty()) ? "EXACT" : loadedTriggerMode;
 
         repeatEntries.clear();
         if (nbt.contains("RepeatEntries")) {
@@ -572,7 +583,8 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         }
 
         excludePlayersAbove = nbt.contains("ExcludePlayersAbove") && nbt.getBoolean("ExcludePlayersAbove");
-        repeatIntervalSeconds = nbt.contains("RepeatIntervalSeconds") ? nbt.getInt("RepeatIntervalSeconds") : 60;
+        int loadedRepeatInterval = nbt.contains("RepeatIntervalSeconds") ? nbt.getInt("RepeatIntervalSeconds") : 60;
+        repeatIntervalSeconds = loadedRepeatInterval < 1 ? 60 : loadedRepeatInterval;
 
         // Detect copied / cloned block
         if (nbt.contains("SavedPosX") && nbt.contains("SavedPosY") && nbt.contains("SavedPosZ")) {
@@ -743,6 +755,29 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         }
         markDirty();
     }
+    public boolean isTriggerPlaying() { return isTriggerPlaying; }
+    public boolean isRepeatPlaying() { return isRepeatPlaying; }
+    public long getActivePlaybackId() { return activePlaybackId; }
+    public long getNextRepeatTime() { return nextRepeatTime; }
+
+    public long startSimulatedTriggerForTest(List<AnnouncementEntry> entries, long nowMs) {
+        long playbackId = ++activePlaybackId;
+        isTriggerPlaying = true;
+        isRepeatPlaying = false;
+        playbackStartTime = nowMs;
+        currentPlaybackTimeoutMs = computePlaybackTimeoutMs(entries != null ? entries : List.of());
+        nextRepeatTime = Long.MAX_VALUE;
+        return playbackId;
+    }
+
+    public long startSimulatedRepeatForTest(List<AnnouncementEntry> entries, long nowMs) {
+        long playbackId = ++activePlaybackId;
+        isRepeatPlaying = true;
+        playbackStartTime = nowMs;
+        currentPlaybackTimeoutMs = computePlaybackTimeoutMs(entries != null ? entries : List.of());
+        return playbackId;
+    }
+
     public void sync() { syncConfigToPlayers(); }
     public World getWorld() { return world; }
 }

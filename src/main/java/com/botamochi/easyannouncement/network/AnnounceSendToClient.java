@@ -188,88 +188,242 @@ public class AnnounceSendToClient {
         });
     }
 
+    public static final class ConfigPayload {
+        public final BlockPos pos;
+        public final int seconds;
+        public final List<Long> selectedPlatforms;
+        public final List<AnnouncementEntry> announcementEntries;
+        public final List<AnnouncementEntry> repeatEntries;
+        public final float volume;
+        public final int range;
+        public final String attenuationType;
+        public final boolean boundingBoxEnabled;
+        public final int startX, startY, startZ, endX, endY, endZ;
+        public final String triggerMode;
+        public final boolean excludePlayersAbove;
+        public final int repeatIntervalSeconds;
+
+        public ConfigPayload(BlockPos pos, int seconds, List<Long> selectedPlatforms,
+                             List<AnnouncementEntry> announcementEntries, List<AnnouncementEntry> repeatEntries,
+                             float volume, int range, String attenuationType, boolean boundingBoxEnabled,
+                             int startX, int startY, int startZ, int endX, int endY, int endZ,
+                             String triggerMode, boolean excludePlayersAbove, int repeatIntervalSeconds) {
+            this.pos = pos;
+            this.seconds = seconds;
+            this.selectedPlatforms = selectedPlatforms;
+            this.announcementEntries = announcementEntries;
+            this.repeatEntries = repeatEntries;
+            this.volume = volume;
+            this.range = range;
+            this.attenuationType = attenuationType;
+            this.boundingBoxEnabled = boundingBoxEnabled;
+            this.startX = startX;
+            this.startY = startY;
+            this.startZ = startZ;
+            this.endX = endX;
+            this.endY = endY;
+            this.endZ = endZ;
+            this.triggerMode = triggerMode;
+            this.excludePlayersAbove = excludePlayersAbove;
+            this.repeatIntervalSeconds = repeatIntervalSeconds;
+        }
+    }
+
+    public static final class AnnounceStartPayload {
+        public final BlockPos pos;
+        public final List<Long> selectedPlatforms;
+        public final List<AnnouncementEntry> announcementEntries;
+        public final String destination;
+        public final String routeType;
+        public final String hh;
+        public final String mm;
+        public final long chosenPlatformId;
+        public final long chosenRouteId;
+        public final int chosenCurrentStationIndex;
+        public final boolean isRepeat;
+        public final long playbackId;
+
+        public AnnounceStartPayload(BlockPos pos, List<Long> selectedPlatforms, List<AnnouncementEntry> announcementEntries,
+                                    String destination, String routeType, String hh, String mm,
+                                    long chosenPlatformId, long chosenRouteId, int chosenCurrentStationIndex,
+                                    boolean isRepeat, long playbackId) {
+            this.pos = pos;
+            this.selectedPlatforms = selectedPlatforms;
+            this.announcementEntries = announcementEntries;
+            this.destination = destination;
+            this.routeType = routeType;
+            this.hh = hh;
+            this.mm = mm;
+            this.chosenPlatformId = chosenPlatformId;
+            this.chosenRouteId = chosenRouteId;
+            this.chosenCurrentStationIndex = chosenCurrentStationIndex;
+            this.isRepeat = isRepeat;
+            this.playbackId = playbackId;
+        }
+    }
+
+    public static ConfigPayload readConfigPayload(PacketByteBuf buf) {
+        BlockPos pos = buf.readBlockPos();
+        int seconds = buf.readInt();
+        long[] platformIds = buf.readLongArray();
+        List<Long> selectedPlatforms = new ArrayList<>(platformIds.length);
+        for (long platformId : platformIds) {
+            selectedPlatforms.add(platformId);
+        }
+
+        List<AnnouncementEntry> announcementEntries = new ArrayList<>();
+        List<AnnouncementEntry> repeatEntries = new ArrayList<>();
+        float volume = 2.0F;
+        int range = 64;
+        String attenuationType = "LINEAR";
+        boolean boundingBoxEnabled = false;
+        int startX = -100, startY = -64, startZ = -100, endX = 100, endY = 320, endZ = 100;
+        String triggerMode = "EXACT";
+        boolean excludePlayersAbove = false;
+        int repeatIntervalSeconds = 60;
+
+        try {
+            if (buf.readableBytes() >= 4) {
+                int entryCount = buf.readInt();
+                if (entryCount < 0 || entryCount > 100) {
+                    throw new IllegalArgumentException("Invalid announcement entryCount: " + entryCount);
+                }
+                for (int i = 0; i < entryCount; i++) {
+                    if (buf.readableBytes() < 1) throw new IllegalStateException("Truncated announcement entry");
+                    String jsonName = buf.readString();
+                    if (buf.readableBytes() < 4) throw new IllegalStateException("Truncated announcement delay");
+                    int delaySeconds = buf.readInt();
+                    announcementEntries.add(new AnnouncementEntry(jsonName, delaySeconds));
+                }
+            }
+            if (buf.readableBytes() >= 4) {
+                int repeatCount = buf.readInt();
+                if (repeatCount < 0 || repeatCount > 100) {
+                    throw new IllegalArgumentException("Invalid repeatCount: " + repeatCount);
+                }
+                for (int i = 0; i < repeatCount; i++) {
+                    if (buf.readableBytes() < 1) throw new IllegalStateException("Truncated repeat entry");
+                    String jsonName = buf.readString();
+                    if (buf.readableBytes() < 4) throw new IllegalStateException("Truncated repeat delay");
+                    int delaySeconds = buf.readInt();
+                    repeatEntries.add(new AnnouncementEntry(jsonName, delaySeconds));
+                }
+            }
+            if (buf.readableBytes() >= 4) {
+                float rawVolume = buf.readFloat();
+                volume = (!Float.isFinite(rawVolume) || rawVolume <= 0.0F)
+                    ? 2.0F
+                    : Math.max(0.1F, Math.min(3.0F, rawVolume));
+            }
+            if (buf.readableBytes() >= 4) {
+                int rawRange = buf.readInt();
+                range = rawRange <= 0 ? 64 : Math.max(16, Math.min(128, rawRange));
+            }
+            if (buf.readableBytes() >= 1) {
+                String rawAtten = buf.readString();
+                attenuationType = ("LINEAR".equals(rawAtten) || "NONE".equals(rawAtten)) ? rawAtten : "LINEAR";
+            }
+            if (buf.readableBytes() >= 1) boundingBoxEnabled = buf.readBoolean();
+            if (buf.readableBytes() >= 24) {
+                startX = buf.readInt();
+                startY = buf.readInt();
+                startZ = buf.readInt();
+                endX = buf.readInt();
+                endY = buf.readInt();
+                endZ = buf.readInt();
+            }
+            if (buf.readableBytes() >= 1) {
+                String rawTrigger = buf.readString();
+                if (rawTrigger != null && !rawTrigger.trim().isEmpty()) {
+                    triggerMode = rawTrigger;
+                }
+            }
+            if (buf.readableBytes() >= 1) excludePlayersAbove = buf.readBoolean();
+            if (buf.readableBytes() >= 4) {
+                int rawRepeat = buf.readInt();
+                repeatIntervalSeconds = rawRepeat < 1 ? 60 : rawRepeat;
+            }
+        } catch (Exception e) {
+            LOGGER.warn("[EasyAnnouncement] Error decoding config payload at {}: {}", pos, e.getMessage());
+        }
+
+        return new ConfigPayload(
+            pos, seconds, selectedPlatforms, announcementEntries, repeatEntries,
+            volume, range, attenuationType, boundingBoxEnabled,
+            startX, startY, startZ, endX, endY, endZ,
+            triggerMode, excludePlayersAbove, repeatIntervalSeconds
+        );
+    }
+
+    public static AnnounceStartPayload readAnnounceStartPayload(PacketByteBuf buf) {
+        BlockPos pos = buf.readBlockPos();
+        long[] platformIds = buf.readLongArray();
+        List<Long> selectedPlatforms = new ArrayList<>(platformIds.length);
+        for (long platformId : platformIds) {
+            selectedPlatforms.add(platformId);
+        }
+
+        List<AnnouncementEntry> announcementEntries = new ArrayList<>();
+        String destination = "unknown";
+        String routeType = "";
+        String hh = "00";
+        String mm = "00";
+        long chosenPlatformId = -1L;
+        long chosenRouteId = -1L;
+        int chosenCurrentStationIndex = -1;
+        boolean isRepeat = false;
+        long playbackId = 0L;
+
+        try {
+            if (buf.readableBytes() > 0) {
+                int formatVersion = buf.readByte() & 0xFF;
+                if (formatVersion >= 1) {
+                    isRepeat = buf.readBoolean();
+                    int entryCount = buf.readInt();
+                    if (entryCount < 0 || entryCount > 100) {
+                        throw new IllegalArgumentException("Invalid announce_start entryCount: " + entryCount);
+                    }
+                    for (int i = 0; i < entryCount; i++) {
+                        if (buf.readableBytes() < 1) throw new IllegalStateException("Truncated announce_start entry");
+                        String jsonName = buf.readString();
+                        if (buf.readableBytes() < 4) throw new IllegalStateException("Truncated announce_start delay");
+                        int delaySeconds = buf.readInt();
+                        announcementEntries.add(new AnnouncementEntry(jsonName, delaySeconds));
+                    }
+                    if (buf.readableBytes() > 0) destination = buf.readString();
+                    if (buf.readableBytes() > 0) routeType = buf.readString();
+                    if (buf.readableBytes() > 0) hh = buf.readString();
+                    if (buf.readableBytes() > 0) mm = buf.readString();
+                    if (buf.readableBytes() >= Long.BYTES) chosenPlatformId = buf.readLong();
+                    if (buf.readableBytes() >= Long.BYTES) chosenRouteId = buf.readLong();
+                    if (buf.readableBytes() >= Integer.BYTES) chosenCurrentStationIndex = buf.readInt();
+                    if (formatVersion >= 2 && buf.readableBytes() >= Long.BYTES) playbackId = buf.readLong();
+                }
+            }
+        } catch (Exception e) {
+            LOGGER.warn("[EasyAnnouncement] Error decoding announce_start payload at {}: {}", pos, e.getMessage());
+        }
+
+        return new AnnounceStartPayload(
+            pos, selectedPlatforms, announcementEntries,
+            destination, routeType, hh, mm,
+            chosenPlatformId, chosenRouteId, chosenCurrentStationIndex,
+            isRepeat, playbackId
+        );
+    }
+
     public static void register() {
         ServerPlayNetworking.registerGlobalReceiver(ID, (server, player, handler, buf, sender) -> {
-            BlockPos pos = buf.readBlockPos();
-            int seconds = buf.readInt();
-            long[] platformIds = buf.readLongArray();
-            List<Long> selectedPlatforms = new ArrayList<>(platformIds.length);
-            for (long platformId : platformIds) {
-                selectedPlatforms.add(platformId);
-            }
-
-            List<AnnouncementEntry> announcementEntries = new ArrayList<>();
-            List<AnnouncementEntry> repeatEntries = new ArrayList<>();
-            float volume = 2.0F;
-            int range = 64;
-            String attenuationType = "LINEAR";
-            boolean boundingBoxEnabled = false;
-            int startX = -100, startY = -64, startZ = -100, endX = 100, endY = 320, endZ = 100;
-            String triggerMode = "EXACT";
-            boolean excludePlayersAbove = false;
-            int repeatIntervalSeconds = 60;
-
-            try {
-                if (buf.readableBytes() >= 4) {
-                    int entryCount = buf.readInt();
-                    if (entryCount >= 0 && entryCount <= 100) {
-                        for (int i = 0; i < entryCount; i++) {
-                            if (buf.readableBytes() < 1) break;
-                            String jsonName = buf.readString();
-                            if (buf.readableBytes() < 4) break;
-                            int delaySeconds = buf.readInt();
-                            announcementEntries.add(new AnnouncementEntry(jsonName, delaySeconds));
-                        }
-                    }
-                }
-                if (buf.readableBytes() >= 4) {
-                    int repeatCount = buf.readInt();
-                    if (repeatCount >= 0 && repeatCount <= 100) {
-                        for (int i = 0; i < repeatCount; i++) {
-                            if (buf.readableBytes() < 1) break;
-                            String jsonName = buf.readString();
-                            if (buf.readableBytes() < 4) break;
-                            int delaySeconds = buf.readInt();
-                            repeatEntries.add(new AnnouncementEntry(jsonName, delaySeconds));
-                        }
-                    }
-                }
-                if (buf.readableBytes() >= 4) volume = buf.readFloat();
-                if (buf.readableBytes() >= 4) range = buf.readInt();
-                if (buf.readableBytes() >= 1) attenuationType = buf.readString();
-                if (buf.readableBytes() >= 1) boundingBoxEnabled = buf.readBoolean();
-                if (buf.readableBytes() >= 24) {
-                    startX = buf.readInt();
-                    startY = buf.readInt();
-                    startZ = buf.readInt();
-                    endX = buf.readInt();
-                    endY = buf.readInt();
-                    endZ = buf.readInt();
-                }
-                if (buf.readableBytes() >= 1) triggerMode = buf.readString();
-                if (buf.readableBytes() >= 1) excludePlayersAbove = buf.readBoolean();
-                if (buf.readableBytes() >= 4) repeatIntervalSeconds = buf.readInt();
-            } catch (Exception e) {
-                LOGGER.warn("[EasyAnnouncement] Error reading config packet from {}: {}", player.getName().getString(), e.getMessage());
-            }
-
-            final float volumeFinal = volume;
-            final int rangeFinal = range;
-            final String attenuationTypeFinal = attenuationType;
-            final boolean boundingBoxEnabledFinal = boundingBoxEnabled;
-            final int[] xyz = {startX, startY, startZ, endX, endY, endZ};
-            final String triggerModeFinal = triggerMode;
-            final boolean excludePlayersAboveFinal = excludePlayersAbove;
-            final int repeatIntervalSecondsFinal = Math.max(1, repeatIntervalSeconds);
+            final ConfigPayload payload = readConfigPayload(buf);
 
             server.execute(() -> {
-                if (!isWithinEditRange(player, pos) || !player.getWorld().isChunkLoaded(pos)) return;
-                if (player.getWorld().getBlockEntity(pos) instanceof AnnounceTile announceTile) {
+                if (!isWithinEditRange(player, payload.pos) || !player.getWorld().isChunkLoaded(payload.pos)) return;
+                if (player.getWorld().getBlockEntity(payload.pos) instanceof AnnounceTile announceTile) {
                     announceTile.updateConfig(
-                        seconds, selectedPlatforms, announcementEntries, repeatEntries,
-                        volumeFinal, rangeFinal, attenuationTypeFinal, boundingBoxEnabledFinal,
-                        xyz[0], xyz[1], xyz[2], xyz[3], xyz[4], xyz[5],
-                        triggerModeFinal, excludePlayersAboveFinal, repeatIntervalSecondsFinal
+                        payload.seconds, payload.selectedPlatforms, payload.announcementEntries, payload.repeatEntries,
+                        payload.volume, payload.range, payload.attenuationType, payload.boundingBoxEnabled,
+                        payload.startX, payload.startY, payload.startZ, payload.endX, payload.endY, payload.endZ,
+                        payload.triggerMode, payload.excludePlayersAbove, payload.repeatIntervalSeconds
                     );
                 }
             });

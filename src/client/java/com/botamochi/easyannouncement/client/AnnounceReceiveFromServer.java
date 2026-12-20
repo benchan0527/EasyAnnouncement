@@ -56,6 +56,24 @@ public class AnnounceReceiveFromServer {
     private static final long MAX_SINGLE_SOUND_MS = 120_000L;
     private static final long SOUND_START_GRACE_MS = 120L;
 
+    public static final class SoundStep {
+        public final String rawSoundPath;
+        public final double duration;
+
+        public SoundStep(String rawSoundPath, double duration) {
+            this.rawSoundPath = rawSoundPath;
+            this.duration = duration;
+        }
+    }
+
+    public interface TestEntryPlayer {
+        void playEntry(AnnouncementEntry entry, AnnouncementContext context, java.util.function.BooleanSupplier cancelled) throws InterruptedException;
+    }
+
+    public interface TestFinishListener {
+        void onFinished(BlockPos pos, long playbackId);
+    }
+
     private static final Map<BlockPos, PlaybackController> controllers = new ConcurrentHashMap<>();
 
     private static class QueuedAnnouncement {
@@ -85,67 +103,24 @@ public class AnnounceReceiveFromServer {
     public static void register() {
         ClientPlayNetworking.registerGlobalReceiver(ANNOUNCE_START_ID, (client, handler, buf, responseSender) -> {
             try {
-                final BlockPos pos = buf.readBlockPos();
-                long[] platformIds = buf.readLongArray();
-                final List<Long> selectedPlatforms = new ArrayList<>(platformIds.length);
-                for (long platformId : platformIds) {
-                    selectedPlatforms.add(platformId);
-                }
+                final AnnounceSendToClient.AnnounceStartPayload payload = AnnounceSendToClient.readAnnounceStartPayload(buf);
 
-                List<AnnouncementEntry> announcementEntries = new ArrayList<>();
-                String destinationLocal = "unknown";
-                String routeTypeLocal = "";
-                String hhLocal = "00";
-                String mmLocal = "00";
-                long chosenPlatformIdLocal = -1L;
-                long chosenRouteIdLocal = -1L;
-                int chosenCurrentStationIndexLocal = -1;
-                boolean isRepeat = false;
-                long playbackId = 0L;
-
-                if (buf.readableBytes() > 0) {
-                    int formatVersion = buf.readByte() & 0xFF;
-                    if (formatVersion >= 1) {
-                        isRepeat = buf.readBoolean();
-                        int entryCount = buf.readInt();
-                        if (entryCount >= 0 && entryCount <= 100) {
-                            for (int i = 0; i < entryCount; i++) {
-                                if (buf.readableBytes() < 1) break;
-                                String jsonName = buf.readString();
-                                if (buf.readableBytes() < 4) break;
-                                int delaySeconds = buf.readInt();
-                                announcementEntries.add(new AnnouncementEntry(jsonName, delaySeconds));
-                            }
-                        }
-                        if (buf.readableBytes() > 0) destinationLocal = buf.readString();
-                        if (buf.readableBytes() > 0) routeTypeLocal = buf.readString();
-                        if (buf.readableBytes() > 0) hhLocal = buf.readString();
-                        if (buf.readableBytes() > 0) mmLocal = buf.readString();
-                        if (buf.readableBytes() >= Long.BYTES) chosenPlatformIdLocal = buf.readLong();
-                        if (buf.readableBytes() >= Long.BYTES) chosenRouteIdLocal = buf.readLong();
-                        if (buf.readableBytes() >= Integer.BYTES) chosenCurrentStationIndexLocal = buf.readInt();
-                        if (formatVersion >= 2 && buf.readableBytes() >= Long.BYTES) playbackId = buf.readLong();
-                    }
-                }
-
-                String routeTypeResolved = routeTypeLocal;
+                String routeTypeResolved = payload.routeType;
                 if (routeTypeResolved == null || routeTypeResolved.isEmpty()
                     || "unknown".equalsIgnoreCase(routeTypeResolved)
                     || "route_type_unknown".equalsIgnoreCase(routeTypeResolved)) {
-                    String derived = deriveRouteTypeFromClientData(chosenRouteIdLocal, selectedPlatforms);
+                    String derived = deriveRouteTypeFromClientData(payload.chosenRouteId, payload.selectedPlatforms);
                     if (derived != null) {
                         routeTypeResolved = derived;
                     }
                 }
 
                 final AnnouncementContext context = new AnnouncementContext(
-                    selectedPlatforms, destinationLocal, routeTypeResolved,
-                    hhLocal, mmLocal, chosenPlatformIdLocal, chosenRouteIdLocal, chosenCurrentStationIndexLocal
+                    payload.selectedPlatforms, payload.destination, routeTypeResolved,
+                    payload.hh, payload.mm, payload.chosenPlatformId, payload.chosenRouteId, payload.chosenCurrentStationIndex
                 );
-                final boolean finalIsRepeat = isRepeat;
-                final long finalPlaybackId = playbackId;
 
-                client.execute(() -> playMultiJsonAnnouncements(client, pos.toImmutable(), announcementEntries, context, finalIsRepeat, finalPlaybackId));
+                client.execute(() -> playMultiJsonAnnouncements(client, payload.pos.toImmutable(), payload.announcementEntries, context, payload.isRepeat, payload.playbackId));
             } catch (Exception e) {
                 LOGGER.warn("[EasyAnnouncement] Error reading announce_start packet: {}", e.getMessage());
             }
@@ -467,19 +442,121 @@ public class AnnounceReceiveFromServer {
         return null;
     }
 
+    public static void enqueueForTest(BlockPos pos, List<AnnouncementEntry> entries, AnnouncementContext context,
+                                      boolean isRepeat, long playbackId,
+                                      TestEntryPlayer entryPlayer, TestFinishListener finishListener) {
+        if (entries == null || entries.isEmpty()) return;
+        PlaybackController ctrl = controllers.computeIfAbsent(pos.toImmutable(), k -> new PlaybackController());
+        QueuedAnnouncement task = new QueuedAnnouncement(new ArrayList<>(entries), context, isRepeat, playbackId);
+        synchronized (ctrl.lock) {
+            if (ctrl.playing) {
+                if (isRepeat) {
+                    return;
+                }
+                if (ctrl.playingRepeat) {
+                    interruptControllerLocked(null, ctrl);
+                    startTestTaskLocked(pos.toImmutable(), ctrl, task, entryPlayer, finishListener);
+                } else if (ctrl.triggerQueue.size() < 8) {
+                    ctrl.triggerQueue.addLast(task);
+                }
+                return;
+            }
+            startTestTaskLocked(pos.toImmutable(), ctrl, task, entryPlayer, finishListener);
+        }
+    }
+
+    public static void stopForTest(BlockPos pos) {
+        stopActiveAnnouncements(null, pos.toImmutable());
+        controllers.remove(pos.toImmutable());
+    }
+
+    private static void startTestTaskLocked(BlockPos pos, PlaybackController ctrl, QueuedAnnouncement task,
+                                            TestEntryPlayer entryPlayer, TestFinishListener finishListener) {
+        final long myGen = ctrl.generation.incrementAndGet();
+        ctrl.playing = true;
+        ctrl.playingRepeat = task.isRepeat;
+
+        Thread worker = new Thread(() -> {
+            boolean completedNormally = false;
+            try {
+                for (AnnouncementEntry entry : task.entries) {
+                    if (Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen) break;
+                    if (entry.isEmpty()) continue;
+                    entryPlayer.playEntry(entry, task.context, () -> Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen);
+                }
+                if (!Thread.currentThread().isInterrupted() && ctrl.generation.get() == myGen) {
+                    completedNormally = true;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                if (completedNormally && finishListener != null) {
+                    finishListener.onFinished(pos, task.playbackId);
+                }
+                synchronized (ctrl.lock) {
+                    if (ctrl.generation.get() == myGen) {
+                        ctrl.playing = false;
+                        ctrl.playingRepeat = false;
+                        ctrl.activeThread = null;
+                        ctrl.activeSound = null;
+                        QueuedAnnouncement next = ctrl.triggerQueue.pollFirst();
+                        if (next != null) {
+                            startTestTaskLocked(pos, ctrl, next, entryPlayer, finishListener);
+                        }
+                    }
+                }
+            }
+        }, "EA-TestPlayer-" + pos.toShortString());
+
+        worker.setDaemon(true);
+        ctrl.activeThread = worker;
+        worker.start();
+    }
+
     private static String deriveFromRoute(Route route) {
         if (route == null) return null;
         if (route.lightRailRouteNumber != null && !route.lightRailRouteNumber.isEmpty()) {
-            int lastPipeIndex = route.lightRailRouteNumber.lastIndexOf('|');
-            String sub = (lastPipeIndex != -1 && lastPipeIndex < route.lightRailRouteNumber.length() - 1)
-                ? route.lightRailRouteNumber.substring(lastPipeIndex + 1)
-                : route.lightRailRouteNumber;
-            return sub.toLowerCase().trim();
+            return extractEnglishPart(route.lightRailRouteNumber);
         }
         if (route.routeType == mtr.data.RouteType.HIGH_SPEED) {
             return "high_speed";
         }
         return null;
+    }
+
+    public static List<SoundStep> parseAnnouncementJson(java.io.Reader reader, String jsonNamespace) {
+        List<SoundStep> steps = new ArrayList<>();
+        if (reader == null) return steps;
+        String ns = (jsonNamespace == null || jsonNamespace.trim().isEmpty()) ? Easyannouncement.MOD_ID : jsonNamespace.trim();
+        Gson gson = new Gson();
+        JsonObject jsonObject = gson.fromJson(reader, JsonObject.class);
+        if (jsonObject != null && jsonObject.has("sounds")) {
+            JsonArray announcementArray = jsonObject.getAsJsonArray("sounds");
+            if (announcementArray != null) {
+                for (int i = 0; i < announcementArray.size(); i++) {
+                    try {
+                        JsonObject announcementObject = announcementArray.get(i).getAsJsonObject();
+                        String rawSoundPath = null;
+                        if (announcementObject.has("soundPath") && !announcementObject.get("soundPath").isJsonNull()) {
+                            rawSoundPath = announcementObject.get("soundPath").getAsString();
+                        } else if (announcementObject.has("soundId") && !announcementObject.get("soundId").isJsonNull()) {
+                            rawSoundPath = announcementObject.get("soundId").getAsString();
+                        }
+                        if (rawSoundPath == null) continue;
+                        rawSoundPath = rawSoundPath.trim();
+                        if (rawSoundPath.isEmpty()) continue;
+                        if (!rawSoundPath.contains(":")) {
+                            rawSoundPath = ns + ":" + rawSoundPath;
+                        }
+                        double duration = (announcementObject.has("duration") && !announcementObject.get("duration").isJsonNull())
+                            ? announcementObject.get("duration").getAsDouble()
+                            : 0.0;
+                        steps.add(new SoundStep(rawSoundPath, duration));
+                    } catch (Exception ignored) {}
+                }
+            }
+        }
+        return steps;
     }
 
     private static List<SoundData> loadAnnouncementSequence(String selectedJson, AnnouncementContext context) {
@@ -506,29 +583,15 @@ public class AnnounceReceiveFromServer {
             : Optional.empty();
 
         if (resourceOptional.isPresent()) {
-            try (InputStream inputStream = resourceOptional.get().getInputStream()) {
-                Gson gson = new Gson();
-                JsonObject jsonObject = gson.fromJson(new InputStreamReader(inputStream, StandardCharsets.UTF_8), JsonObject.class);
-                if (jsonObject != null && jsonObject.has("sounds")) {
-                    JsonArray announcementArray = jsonObject.getAsJsonArray("sounds");
-                    if (announcementArray != null) {
-                        for (int i = 0; i < announcementArray.size(); i++) {
-                            try {
-                                JsonObject announcementObject = announcementArray.get(i).getAsJsonObject();
-                                if (!announcementObject.has("soundPath")) continue;
-                                String rawSoundPath = announcementObject.get("soundPath").getAsString();
-                                if (!rawSoundPath.contains(":")) {
-                                    rawSoundPath = jsonNamespace + ":" + rawSoundPath;
-                                }
-                                double duration = announcementObject.has("duration") ? announcementObject.get("duration").getAsDouble() : 0.0;
-                                for (String formatted : getFormattedAnnouncement(rawSoundPath, context)) {
-                                    soundDataList.add(new SoundData(formatted, duration));
-                                }
-                            } catch (Exception ignored) {}
-                        }
+            try (InputStream inputStream = resourceOptional.get().getInputStream();
+                 InputStreamReader reader = new InputStreamReader(inputStream, StandardCharsets.UTF_8)) {
+                List<SoundStep> steps = parseAnnouncementJson(reader, jsonNamespace);
+                for (SoundStep step : steps) {
+                    for (String formatted : getFormattedAnnouncement(step.rawSoundPath, context)) {
+                        soundDataList.add(new SoundData(formatted, step.duration));
                     }
-                    return soundDataList;
                 }
+                return soundDataList;
             } catch (Exception e) {
                 LOGGER.warn("[EasyAnnouncement] Failed loading JSON '{}': {}", selectedJson, e.getMessage());
             }
@@ -575,14 +638,14 @@ public class AnnounceReceiveFromServer {
                                          String currentStationName, String nextStationName) {
         if (soundPath == null || soundPath.isEmpty()) return "";
         String formatted = soundPath
-            .replace("($track)", platformName == null ? "" : platformName)
-            .replace("($boundfor)", destination == null ? "" : destination)
+            .replace("($track)", platformName == null ? "" : cleanMtrText(platformName))
+            .replace("($boundfor)", destination == null ? "" : cleanMtrText(destination))
             .replace("($routetype)", cleanRouteText(routeType))
-            .replace("($route)", routeName == null ? "" : cleanRouteText(routeName))
+            .replace("($route)", routeName == null ? "" : cleanRouteText(extractEnglishPart(routeName)))
             .replace("($hh)", hh == null ? "00" : hh)
             .replace("($mm)", mm == null ? "00" : mm)
-            .replace("($currentstation)", currentStationName == null ? "" : currentStationName)
-            .replace("($nextstation)", nextStationName == null ? "" : nextStationName);
+            .replace("($currentstation)", currentStationName == null ? "" : cleanMtrText(currentStationName))
+            .replace("($nextstation)", nextStationName == null ? "" : cleanMtrText(nextStationName));
         return sanitizeSoundIdentifier(formatted);
     }
 
@@ -613,8 +676,7 @@ public class AnnounceReceiveFromServer {
         if (context.getChosenRouteId() != -1L) {
             Route route = ClientData.DATA_CACHE.routeIdMap.get(context.getChosenRouteId());
             if (route == null || route.name == null || route.name.isEmpty()) return "route_name_unknown";
-            int doublePipeIndex = route.name.indexOf("||");
-            return cleanRouteText(doublePipeIndex > 0 ? route.name.substring(0, doublePipeIndex) : route.name);
+            return cleanRouteText(extractEnglishPart(route.name));
         }
         List<Long> selectedPlatforms = context.getPlatformIds();
         if (selectedPlatforms.isEmpty()) return "route_name_not_found";
@@ -637,8 +699,7 @@ public class AnnounceReceiveFromServer {
         Collections.sort(all);
         Route route = ClientData.DATA_CACHE.routeIdMap.get(all.get(0).routeId);
         if (route == null || route.name == null || route.name.isEmpty()) return "route_name_unknown";
-        int doublePipeIndex = route.name.indexOf("||");
-        return cleanRouteText(doublePipeIndex > 0 ? route.name.substring(0, doublePipeIndex) : route.name);
+        return cleanRouteText(extractEnglishPart(route.name));
     }
 
     private static String getCurrentStationName(AnnouncementContext context) {
@@ -694,12 +755,12 @@ public class AnnounceReceiveFromServer {
         return "next_station_name_unknown";
     }
 
+    public static String extractEnglishPart(String rawName) {
+        return AnnounceTile.extractAfterLastPipe(rawName);
+    }
+
     private static String extractEnglishClean(String rawName) {
-        int lastPipeIndex = rawName.lastIndexOf('|');
-        String englishOnly = (lastPipeIndex != -1 && lastPipeIndex < rawName.length() - 1)
-            ? rawName.substring(lastPipeIndex + 1)
-            : rawName;
-        return cleanMtrText(englishOnly);
+        return cleanMtrText(extractEnglishPart(rawName));
     }
 
     public static String cleanMtrText(String text) {

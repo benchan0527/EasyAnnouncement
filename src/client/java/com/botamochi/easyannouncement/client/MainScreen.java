@@ -50,7 +50,7 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
     // XYZ coordinate input fields
     private int scrollOffset = 0;
     private static final int MIN_SCREEN_HEIGHT = 240; // Lower threshold to enable scrolling
-    private static final int CONTENT_HEIGHT = 520; // Total height needed for all elements
+    private static final int CONTENT_HEIGHT = 550; // Total height needed for all elements
 
     // Repeat entries UI
     private List<AnnouncementEntry> workingTriggerEntries = new ArrayList<>();
@@ -263,6 +263,7 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
             startXField = new TextFieldWidget(this.textRenderer, startXPos, yStart + 12 * yOffset - scrollOffset, fieldWidth, fieldHeight, Text.translatable("gui.easyannouncement.start_x"));
             startXField.setText(String.valueOf(announceTile.getStartX()));
             startXField.setMaxLength(10);
+            startXField.setChangedListener(text -> autoSave());
             if (isElementVisible(yStart + 12 * yOffset - scrollOffset, fieldHeight)) {
                 this.addDrawableChild(startXField);
             }
@@ -270,6 +271,7 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
             startYField = new TextFieldWidget(this.textRenderer, startXPos + fieldWidth + labelOffset, yStart + 12 * yOffset - scrollOffset, fieldWidth, fieldHeight, Text.translatable("gui.easyannouncement.start_y"));
             startYField.setText(String.valueOf(announceTile.getStartY()));
             startYField.setMaxLength(10);
+            startYField.setChangedListener(text -> autoSave());
             if (isElementVisible(yStart + 12 * yOffset - scrollOffset, fieldHeight)) {
                 this.addDrawableChild(startYField);
             }
@@ -277,29 +279,33 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
             startZField = new TextFieldWidget(this.textRenderer, startXPos + 2 * (fieldWidth + labelOffset), yStart + 12 * yOffset - scrollOffset, fieldWidth, fieldHeight, Text.translatable("gui.easyannouncement.start_z"));
             startZField.setText(String.valueOf(announceTile.getStartZ()));
             startZField.setMaxLength(10);
+            startZField.setChangedListener(text -> autoSave());
             if (isElementVisible(yStart + 12 * yOffset - scrollOffset, fieldHeight)) {
                 this.addDrawableChild(startZField);
             }
 
             // End coordinates (row 2)
-            endXField = new TextFieldWidget(this.textRenderer, startXPos, yStart + 13 * yOffset - scrollOffset, fieldWidth, fieldHeight, Text.translatable("gui.easyannouncement.end_x"));
+            endXField = new TextFieldWidget(this.textRenderer, startXPos, yStart + 14 * yOffset - scrollOffset, fieldWidth, fieldHeight, Text.translatable("gui.easyannouncement.end_x"));
             endXField.setText(String.valueOf(announceTile.getEndX()));
             endXField.setMaxLength(10);
-            if (isElementVisible(yStart + 13 * yOffset - scrollOffset, fieldHeight)) {
+            endXField.setChangedListener(text -> autoSave());
+            if (isElementVisible(yStart + 14 * yOffset - scrollOffset, fieldHeight)) {
                 this.addDrawableChild(endXField);
             }
 
-            endYField = new TextFieldWidget(this.textRenderer, startXPos + fieldWidth + labelOffset, yStart + 13 * yOffset - scrollOffset, fieldWidth, fieldHeight, Text.translatable("gui.easyannouncement.end_y"));
+            endYField = new TextFieldWidget(this.textRenderer, startXPos + fieldWidth + labelOffset, yStart + 14 * yOffset - scrollOffset, fieldWidth, fieldHeight, Text.translatable("gui.easyannouncement.end_y"));
             endYField.setText(String.valueOf(announceTile.getEndY()));
             endYField.setMaxLength(10);
-            if (isElementVisible(yStart + 13 * yOffset - scrollOffset, fieldHeight)) {
+            endYField.setChangedListener(text -> autoSave());
+            if (isElementVisible(yStart + 14 * yOffset - scrollOffset, fieldHeight)) {
                 this.addDrawableChild(endYField);
             }
 
-            endZField = new TextFieldWidget(this.textRenderer, startXPos + 2 * (fieldWidth + labelOffset), yStart + 13 * yOffset - scrollOffset, fieldWidth, fieldHeight, Text.translatable("gui.easyannouncement.end_z"));
+            endZField = new TextFieldWidget(this.textRenderer, startXPos + 2 * (fieldWidth + labelOffset), yStart + 14 * yOffset - scrollOffset, fieldWidth, fieldHeight, Text.translatable("gui.easyannouncement.end_z"));
             endZField.setText(String.valueOf(announceTile.getEndZ()));
             endZField.setMaxLength(10);
-            if (isElementVisible(yStart + 13 * yOffset - scrollOffset, fieldHeight)) {
+            endZField.setChangedListener(text -> autoSave());
+            if (isElementVisible(yStart + 14 * yOffset - scrollOffset, fieldHeight)) {
                 this.addDrawableChild(endZField);
             }
 
@@ -318,20 +324,20 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
             }
 
             // Paste All Positions Button
-            ButtonWidget pasteAllButton = new ButtonWidget(buttonX, yStart + 13 * yOffset - scrollOffset, buttonSmallWidth, buttonSmallHeight,
+            ButtonWidget pasteAllButton = new ButtonWidget(buttonX, yStart + 14 * yOffset - scrollOffset, buttonSmallWidth, buttonSmallHeight,
                 Text.translatable("gui.easyannouncement.paste_all_positions"), button -> {
                     pasteAllPositions();
                 });
-            if (isElementVisible(yStart + 13 * yOffset - scrollOffset, buttonSmallHeight)) {
+            if (isElementVisible(yStart + 14 * yOffset - scrollOffset, buttonSmallHeight)) {
                 this.addDrawableChild(pasteAllButton);
             }
         }
 
         // Done/Close Button - saves automatically when closed
-        ButtonWidget doneButton = new ButtonWidget(x, yStart + 14 * yOffset - scrollOffset, buttonWidth, buttonHeight, Text.translatable("gui.easyannouncement.done"), button -> {
+        ButtonWidget doneButton = new ButtonWidget(x, yStart + 15 * yOffset + 6 - scrollOffset, buttonWidth, buttonHeight, Text.translatable("gui.easyannouncement.done"), button -> {
             saveAndClose();
         });
-        if (isElementVisible(yStart + 14 * yOffset - scrollOffset, buttonHeight)) {
+        if (isElementVisible(yStart + 15 * yOffset + 6 - scrollOffset, buttonHeight)) {
             this.addDrawableChild(doneButton);
         }
         // Scroll functionality is handled by mouse wheel (mouseScrolled method)
@@ -341,6 +347,7 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
     // Reset scroll offset when screen is resized or initialized
     @Override
     public void resize(MinecraftClient client, int width, int height) {
+        autoSave();
         this.scrollOffset = 0; // Reset scroll on resize
         super.resize(client, width, height);
     }
@@ -494,9 +501,9 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
             return true;
         }
         
-        // Arrow key scrolling
+        // Arrow key scrolling (only when no text field is focused)
         int maxScrollOffset = Math.max(0, CONTENT_HEIGHT - this.height + 40);
-        if (maxScrollOffset > 0) {
+        if (maxScrollOffset > 0 && !(this.getFocused() instanceof TextFieldWidget)) {
             if (keyCode == GLFW.GLFW_KEY_UP) {
                 autoSave();
                 scrollOffset = Math.max(0, scrollOffset - 30);
@@ -530,13 +537,15 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
             int yStart = 20;
             
             // Draw "Start Coordinates" label above start coordinate fields
-            if (startXField != null && isElementVisible(yStart + 11 * yOffset - scrollOffset - 15, 10)) {
-                this.textRenderer.draw(matrices, Text.translatable("gui.easyannouncement.start_coordinates"), x, yStart + 11 * yOffset - scrollOffset - 15, 0xFFFFFF);
+            int startLabelY = yStart + 12 * yOffset - scrollOffset - 12;
+            if (startXField != null && isElementVisible(startLabelY, 10)) {
+                this.textRenderer.draw(matrices, Text.translatable("gui.easyannouncement.start_coordinates"), x, startLabelY, 0xFFFFFF);
             }
 
             // Draw "End Coordinates" label above end coordinate fields
-            if (endXField != null && isElementVisible(yStart + 12 * yOffset - scrollOffset - 15, 10)) {
-                this.textRenderer.draw(matrices, Text.translatable("gui.easyannouncement.end_coordinates"), x, yStart + 12 * yOffset - scrollOffset - 15, 0xFFFFFF);
+            int endLabelY = yStart + 14 * yOffset - scrollOffset - 12;
+            if (endXField != null && isElementVisible(endLabelY, 10)) {
+                this.textRenderer.draw(matrices, Text.translatable("gui.easyannouncement.end_coordinates"), x, endLabelY, 0xFFFFFF);
             }
         }
     }
@@ -914,48 +923,12 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
      * - "startX startY startZ endX endY endZ" (6 numbers, space or comma separated)
      * - "x y z" (3 numbers - fills start, copies same to end)
      */
-    private int[] parseAllPositions(String text) {
+    public static int[] parseAllPositions(String text) {
         if (text == null || text.trim().isEmpty()) {
             return null;
         }
-        
-        text = text.trim();
-        
-        // Try space-separated format first
-        String[] parts = text.split("\\s+");
-        
-        // If 6 numbers: startX startY startZ endX endY endZ
-        if (parts.length == 6) {
-            try {
-                return new int[]{
-                    Integer.parseInt(parts[0]),
-                    Integer.parseInt(parts[1]),
-                    Integer.parseInt(parts[2]),
-                    Integer.parseInt(parts[3]),
-                    Integer.parseInt(parts[4]),
-                    Integer.parseInt(parts[5])
-                };
-            } catch (NumberFormatException e) {
-                // Fall through to try comma-separated
-            }
-        }
-        
-        // If 3 numbers: x y z (fill start, copy to end)
-        if (parts.length == 3) {
-            try {
-                int x = Integer.parseInt(parts[0]);
-                int y = Integer.parseInt(parts[1]);
-                int z = Integer.parseInt(parts[2]);
-                return new int[]{x, y, z, x, y, z};
-            } catch (NumberFormatException e) {
-                // Fall through to try comma-separated
-            }
-        }
-        
-        // Try comma-separated format: "x,y,z" or "x, y, z"
-        parts = text.split("\\s*,\\s*");
-        
-        // If 6 numbers: startX,startY,startZ,endX,endY,endZ
+
+        String[] parts = text.trim().split("[\\s,]+");
         if (parts.length == 6) {
             try {
                 return new int[]{
@@ -970,8 +943,6 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
                 return null;
             }
         }
-        
-        // If 3 numbers: x,y,z (fill start, copy to end)
         if (parts.length == 3) {
             try {
                 int x = Integer.parseInt(parts[0]);
@@ -982,7 +953,6 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
                 return null;
             }
         }
-        
         return null;
     }
 }

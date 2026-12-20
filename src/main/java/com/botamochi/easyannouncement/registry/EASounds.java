@@ -17,8 +17,7 @@ public class EASounds {
     private static final Map<String, SoundEvent> SOUND_EVENTS = new HashMap<>();
 
     public static void register() {
-        try {
-            InputStream stream = EASounds.class.getClassLoader().getResourceAsStream("assets/" + Easyannouncement.MOD_ID + "/sounds.json");
+        try (InputStream stream = EASounds.class.getClassLoader().getResourceAsStream("assets/" + Easyannouncement.MOD_ID + "/sounds.json")) {
             if (stream == null) {
                 System.err.println("Failed to load default sounds.json");
                 return;
