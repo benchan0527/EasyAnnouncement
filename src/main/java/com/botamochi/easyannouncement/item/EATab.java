@@ -18,6 +18,8 @@ public class EATab {
         EA = Registry.register(Registries.ITEM_GROUP, EA_KEY,
             FabricItemGroup.builder()
                 .displayName(Text.literal("EasyAnnouncement"))
-                .icon(() -> new ItemStack(Easyannouncement.EA_BLOCKITEM)).build());
+                .icon(() -> new ItemStack(Easyannouncement.EA_BLOCKITEM))
+                .entries((displayContext, entries) -> entries.add(Easyannouncement.EA_BLOCKITEM))
+                .build());
     }
 }

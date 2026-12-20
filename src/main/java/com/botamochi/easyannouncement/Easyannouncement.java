@@ -31,7 +31,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public class Easyannouncement implements ModInitializer {
 
-    public static String MOD_ID = "easyannouncement";
+    public static final String MOD_ID = "easyannouncement";
     public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
 
     // Tile positions stored per-world in SavedData, keyed by world
@@ -67,12 +67,12 @@ public class Easyannouncement implements ModInitializer {
 
     @Override
     public void onInitialize() {
-        // Item group registration
-        EATab.init();
-
-        // Block and block item registration
+        // Block and block item registration BEFORE item group
         Registry.register(Registries.BLOCK, id("announce_block"), EA_BLOCK);
         Registry.register(Registries.ITEM, id("announce_block"), EA_BLOCKITEM);
+
+        // Item group registration
+        EATab.init();
 
         // Block entity registration
         EATile.init();
@@ -91,30 +91,15 @@ public class Easyannouncement implements ModInitializer {
         AnnounceSendToClient.registerMTRDataResponse();
         AnnounceSendToClient.registerAutoDetectResponse();
 
-        // World load - pre-populate cache
+        // World load/unload & server stop lifecycle - prevent world memory leaks
         ServerWorldEvents.LOAD.register((server, world) -> {
             if (!world.isClient()) {
                 savedDataCache.computeIfAbsent(world,
                     w -> AnnounceTilePositionsSavedData.createAndLoad((ServerWorld) w));
             }
         });
-
-        // Drive AnnounceTile ticking via global server tick events
-        ServerTickEvents.END_SERVER_TICK.register(server -> {
-            if (server.isStopping()) return;
-            for (ServerWorld world : server.getWorlds()) {
-                if (world.isClient()) continue;
-                AnnounceTilePositionsSavedData data = savedDataCache.get(world);
-                if (data == null) continue;
-                for (BlockPos pos : data.getPositions()) {
-                    var be = world.getBlockEntity(pos);
-                    if (be instanceof AnnounceTile tile) {
-                        tile.tick(world, pos, world.getBlockState(pos));
-                    }
-                }
-            }
-        });
-
+        ServerWorldEvents.UNLOAD.register((server, world) -> savedDataCache.remove(world));
+        ServerLifecycleEvents.SERVER_STOPPED.register(server -> savedDataCache.clear());
     }
 
     // Legacy: register without world context

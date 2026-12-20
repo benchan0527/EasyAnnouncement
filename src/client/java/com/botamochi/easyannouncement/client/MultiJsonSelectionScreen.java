@@ -147,25 +147,18 @@ public class MultiJsonSelectionScreen extends Screen {
                         }
                     }
                     
-                    // Step 3: Load JSON sequence files from sounds folder
-                    // These are custom announcement JSON files like normalsoon.json, nextstop.json, etc.
-                    // Check if namespace is easyannouncement or if it's a resource pack namespace
-                    // Also scan mtr namespace for JSON sequence files
-                    if (ns.equals("easyannouncement") || ns.equals("mtr")) {
-                        for (Identifier id : rm.findResources("sounds", path -> {
-                            String pathStr = path.getPath().toLowerCase();
-                            // Only match .json files that are NOT sounds.json (the main sounds manifest)
-                            return pathStr.endsWith(".json") && !pathStr.equals("sounds.json");
-                        }).keySet()) {
-                            if (ns.equals(id.getNamespace())) {
-                                String path = id.getPath();
-                                // Extract just the filename without extension and without "sounds/" prefix
-                                String jsonName = path.replace("sounds/", "").replace(".json", "");
-                                String namespaced = ns + ":" + jsonName;
-                                
-                                if (!availableJsonFiles.contains(namespaced)) {
-                                    availableJsonFiles.add(namespaced);
-                                }
+                    // Step 3: Load JSON sequence files from sounds folder across ALL resourcepack namespaces
+                    for (Identifier id : rm.findResources("sounds", path -> {
+                        String pathStr = path.getPath().toLowerCase();
+                        return pathStr.endsWith(".json") && !pathStr.equals("sounds.json");
+                    }).keySet()) {
+                        if (ns.equals(id.getNamespace())) {
+                            String path = id.getPath();
+                            String jsonName = path.replace("sounds/", "").replace(".json", "");
+                            String namespaced = ns + ":" + jsonName;
+                            
+                            if (!availableJsonFiles.contains(namespaced)) {
+                                availableJsonFiles.add(namespaced);
                             }
                         }
                     }
@@ -358,17 +351,20 @@ public class MultiJsonSelectionScreen extends Screen {
         addDrawableChild(removeButton);
     }
         
-        // Bottom controls centered to match MainScreen
-        int bottomStartY = panelY + panelHeight - 80;
+        // Bottom controls centered inside panel so Save & Cancel are always visible and clickable
+        int bottomStartY = Math.min(this.height - 52, panelY + panelHeight - 54);
         addButton = ButtonWidget.builder(Text.translatable("gui.easyannouncement.add_entry"),
             button -> addNewEntry()).dimensions(centerX, bottomStartY, buttonWidth, buttonHeight).build();
         addDrawableChild(addButton);
 
+        int halfWidth = (buttonWidth - 8) / 2;
         saveButton = ButtonWidget.builder(Text.translatable("gui.easyannouncement.save"),
-            button -> saveAndClose()).dimensions(centerX, bottomStartY + 40, buttonWidth, buttonHeight).build();
+            button -> saveAndClose()).dimensions(centerX, bottomStartY + 26, halfWidth, buttonHeight).build();
+        addDrawableChild(saveButton);
 
         cancelButton = ButtonWidget.builder(Text.translatable("gui.easyannouncement.cancel"),
-            button -> close()).dimensions(centerX, bottomStartY + 80, buttonWidth, buttonHeight).build();
+            button -> close()).dimensions(centerX + halfWidth + 8, bottomStartY + 26, halfWidth, buttonHeight).build();
+        addDrawableChild(cancelButton);
     }
 
     private String getEntryDisplayText(int index) {

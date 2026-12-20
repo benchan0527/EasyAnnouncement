@@ -20,16 +20,16 @@ public class AnnounceTilePositionsSavedData extends PersistentState {
         super();
     }
 
-    public Set<BlockPos> getPositions() {
-        return announceTilePositions;
+    public synchronized Set<BlockPos> getPositions() {
+        return new HashSet<>(announceTilePositions);
     }
 
-    public void addPosition(BlockPos pos) {
-        announceTilePositions.add(pos);
+    public synchronized void addPosition(BlockPos pos) {
+        announceTilePositions.add(pos.toImmutable());
         markDirty();
     }
 
-    public void removePosition(BlockPos pos) {
+    public synchronized void removePosition(BlockPos pos) {
         announceTilePositions.remove(pos);
         markDirty();
     }

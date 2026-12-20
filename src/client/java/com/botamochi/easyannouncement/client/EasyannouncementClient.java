@@ -2,15 +2,16 @@ package com.botamochi.easyannouncement.client;
 
 import com.botamochi.easyannouncement.Easyannouncement;
 import com.botamochi.easyannouncement.screen.EAScreenHandlers;
-import com.botamochi.easyannouncement.client.MainScreen;
-import com.botamochi.easyannouncement.screen.MainScreenHandler;
 import net.fabricmc.api.ClientModInitializer;
-import net.fabricmc.fabric.api.client.rendering.v1.BlockEntityRendererRegistry;
+import net.fabricmc.fabric.api.blockrenderlayer.v1.BlockRenderLayerMap;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
-import net.minecraft.client.MinecraftClient;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.screenhandler.v1.ScreenRegistry;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.render.RenderLayer;
 import net.minecraft.text.Text;
+import net.minecraft.util.math.MathHelper;
 
 public class EasyannouncementClient implements ClientModInitializer {
 
@@ -19,17 +20,15 @@ public class EasyannouncementClient implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
-        // Block render layer
-        net.fabricmc.fabric.api.blockrenderlayer.v1.BlockRenderLayerMap.INSTANCE.putBlock(
-            Easyannouncement.EA_BLOCK, net.minecraft.client.render.RenderLayer.getTranslucent());
-
-        // Screen handler
+        BlockRenderLayerMap.INSTANCE.putBlock(Easyannouncement.EA_BLOCK, RenderLayer.getTranslucent());
         ScreenRegistry.register(EAScreenHandlers.MAIN_SCREEN_HANDLER, MainScreen::new);
-
-        // Register client-side networking
         AnnounceReceiveFromServer.register();
 
-        // Register client commands
+        // Stop all active sound threads & clear state on disconnect/world leave
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            AnnounceReceiveFromServer.stopAllAnnouncements();
+        });
+
         registerCommands();
     }
 
@@ -39,9 +38,9 @@ public class EasyannouncementClient implements ClientModInitializer {
                 .executes(context -> {
                     MinecraftClient client = MinecraftClient.getInstance();
                     if (client.player != null) {
-                        int x = (int) client.player.getX();
-                        int y = (int) client.player.getY();
-                        int z = (int) client.player.getZ();
+                        int x = MathHelper.floor(client.player.getX());
+                        int y = MathHelper.floor(client.player.getY());
+                        int z = MathHelper.floor(client.player.getZ());
                         firstPosition = new int[]{x, y, z};
                         client.player.sendMessage(Text.literal("First position set: " + x + ", " + y + ", " + z), true);
                         if (secondPosition != null) {
@@ -56,9 +55,9 @@ public class EasyannouncementClient implements ClientModInitializer {
                 .executes(context -> {
                     MinecraftClient client = MinecraftClient.getInstance();
                     if (client.player != null) {
-                        int x = (int) client.player.getX();
-                        int y = (int) client.player.getY();
-                        int z = (int) client.player.getZ();
+                        int x = MathHelper.floor(client.player.getX());
+                        int y = MathHelper.floor(client.player.getY());
+                        int z = MathHelper.floor(client.player.getZ());
                         secondPosition = new int[]{x, y, z};
                         client.player.sendMessage(Text.literal("Second position set: " + x + ", " + y + ", " + z), true);
                         if (firstPosition != null) {
@@ -113,11 +112,6 @@ public class EasyannouncementClient implements ClientModInitializer {
         client.player.sendMessage(Text.literal("Copied to clipboard: " + clipboardText), true);
     }
 
-    public static int[] getFirstPosition() {
-        return firstPosition;
-    }
-
-    public static int[] getSecondPosition() {
-        return secondPosition;
-    }
+    public static int[] getFirstPosition() { return firstPosition; }
+    public static int[] getSecondPosition() { return secondPosition; }
 }

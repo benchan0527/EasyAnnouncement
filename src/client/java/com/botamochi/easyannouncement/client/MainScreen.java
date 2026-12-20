@@ -108,7 +108,7 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
                 workingRepeatEntries.add(entry.copy());
             }
             secondsField = new TextFieldWidget(textRenderer, x, yStart + 2 * yOffset - scrollOffset, buttonWidth, buttonHeight, Text.translatable("gui.easyannouncement.seconds_input"));
-            secondsField.setMaxLength(3);
+            secondsField.setMaxLength(4);
             secondsField.setText(String.valueOf(announceTile.getSeconds()));
             secondsField.setChangedListener(text -> autoSave());
             if (isElementVisible(yStart + 2 * yOffset - scrollOffset, buttonHeight)) {
@@ -120,7 +120,7 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
         ButtonWidget platformButton = ButtonWidget.builder(Text.translatable("gui.easyannouncement.platform_selection"), button -> {
             if (announceTile != null) {
                 autoSave(); // Save before opening child screen
-                this.client.setScreen(new PlatformSelectionScreen(announceTile.getPos(), announceTile.getSelectedPlatformIds(), announceTile.needsLegacyMigration()));
+                this.client.setScreen(new PlatformSelectionScreen(this, announceTile.getPos(), announceTile.getSelectedPlatformIds(), announceTile.needsLegacyMigration()));
             }
         }).dimensions(x, yStart - scrollOffset, buttonWidth, buttonHeight).build();
         if (isElementVisible(yStart - scrollOffset, buttonHeight)) {
@@ -134,7 +134,7 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
         ButtonWidget routeButton = ButtonWidget.builder(Text.translatable("gui.easyannouncement.route_selection"), button -> {
             if (announceTile != null) {
                 autoSave(); // Save before opening child screen
-                this.client.setScreen(new RouteSelectionScreen(announceTile.getPos(), announceTile.getSelectedPlatformIds()));
+                this.client.setScreen(new RouteSelectionScreen(this, announceTile.getPos(), announceTile.getSelectedPlatformIds()));
             }
         }).dimensions(x, yStart + 1 * yOffset - scrollOffset, buttonWidth, buttonHeight).build();
         if (isElementVisible(yStart + 1 * yOffset - scrollOffset, buttonHeight)) {
@@ -214,6 +214,7 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
                 @Override
                 protected void applyValue() {
                     currentVolume = (float) (0.1 + this.value * 2.9);
+                    autoSave();
                 }
             };
             if (isElementVisible(yStart + 6 * yOffset - scrollOffset, buttonHeight)) {
@@ -235,22 +236,35 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
                 protected void applyValue() {
                     int range = (int) (16 + this.value * 112);
                     currentRange = range;
+                    autoSave();
                 }
             };
             if (isElementVisible(yStart + 7 * yOffset - scrollOffset, buttonHeight)) {
                 this.addDrawableChild(rangeSlider);
             }
             
-            // Bounding Box Checkbox
+            // Bounding Box Checkbox (auto-save on toggle so scroll/child screens never revert it)
             boundingBoxCheckbox = new CheckboxWidget(x, yStart + 8 * yOffset - scrollOffset, buttonWidth, buttonHeight,
-                Text.translatable("gui.easyannouncement.enable_area_limit"), announceTile.isBoundingBoxEnabled());
+                Text.translatable("gui.easyannouncement.enable_area_limit"), announceTile.isBoundingBoxEnabled()) {
+                @Override
+                public void onPress() {
+                    super.onPress();
+                    autoSave();
+                }
+            };
             if (isElementVisible(yStart + 8 * yOffset - scrollOffset, buttonHeight)) {
                 this.addDrawableChild(boundingBoxCheckbox);
             }
 
-            // Exclude Players Above Checkbox (placed after repeat mode)
+            // Exclude Players Above Checkbox (auto-save on toggle)
             excludePlayersAboveCheckbox = new CheckboxWidget(x, yStart + 10 * yOffset - scrollOffset, buttonWidth, buttonHeight,
-                Text.translatable("gui.easyannouncement.exclude_players_above"), announceTile.isExcludePlayersAbove());
+                Text.translatable("gui.easyannouncement.exclude_players_above"), announceTile.isExcludePlayersAbove()) {
+                @Override
+                public void onPress() {
+                    super.onPress();
+                    autoSave();
+                }
+            };
             if (isElementVisible(yStart + 10 * yOffset - scrollOffset, buttonHeight)) {
                 this.addDrawableChild(excludePlayersAboveCheckbox);
             }
@@ -363,6 +377,7 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
             }
             
             if (oldScrollOffset != scrollOffset) {
+                autoSave();
                 this.init(); // Refresh the UI
                 return true;
             }
@@ -379,159 +394,90 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
 
     // Auto-save when closing the screen
     private void saveAndClose() {
-        AnnounceTile announceTile = getAnnounceTile();
-        if (announceTile != null && secondsField != null) {
-            try {
-                int seconds = Integer.parseInt(secondsField.getText());
-                float volume = currentVolume;
-                int range = currentRange;
-                if (volume < 0.1f || volume > 3.0f) volume = announceTile.getSoundVolume();
-                if (range < 16 || range > 128) range = announceTile.getSoundRange();
-
-                int startX = announceTile.getStartX();
-                int startY = announceTile.getStartY();
-                int startZ = announceTile.getStartZ();
-                int endX = announceTile.getEndX();
-                int endY = announceTile.getEndY();
-                int endZ = announceTile.getEndZ();
-
-                try {
-                    if (startXField != null && !startXField.getText().isEmpty()) startX = Integer.parseInt(startXField.getText());
-                } catch (NumberFormatException ignored) {}
-                try {
-                    if (startYField != null && !startYField.getText().isEmpty()) startY = Integer.parseInt(startYField.getText());
-                } catch (NumberFormatException ignored) {}
-                try {
-                    if (startZField != null && !startZField.getText().isEmpty()) startZ = Integer.parseInt(startZField.getText());
-                } catch (NumberFormatException ignored) {}
-                try {
-                    if (endXField != null && !endXField.getText().isEmpty()) endX = Integer.parseInt(endXField.getText());
-                } catch (NumberFormatException ignored) {}
-                try {
-                    if (endYField != null && !endYField.getText().isEmpty()) endY = Integer.parseInt(endYField.getText());
-                } catch (NumberFormatException ignored) {}
-                try {
-                    if (endZField != null && !endZField.getText().isEmpty()) endZ = Integer.parseInt(endZField.getText());
-                } catch (NumberFormatException ignored) {}
-
-                boolean boundingBoxEnabled = boundingBoxCheckbox != null ? boundingBoxCheckbox.isChecked() : announceTile.isBoundingBoxEnabled();
-                boolean excludePlayersAbove = excludePlayersAboveCheckbox != null ? excludePlayersAboveCheckbox.isChecked() : announceTile.isExcludePlayersAbove();
-                String triggerMode = announceTile.getTriggerMode();
-
-                List<AnnouncementEntry> triggerEntries = workingTriggerEntries.stream()
-                    .filter(entry -> !entry.isEmpty())
-                    .collect(Collectors.toList());
-                List<AnnouncementEntry> repeatEntries = workingRepeatEntries.stream()
-                    .filter(entry -> !entry.isEmpty())
-                    .collect(Collectors.toList());
-                int repeatIntervalSeconds;
-                if (repeatIntervalField != null && !repeatIntervalField.getText().trim().isEmpty()) {
-                    repeatIntervalSeconds = Math.max(1, Integer.parseInt(repeatIntervalField.getText().trim()));
-                } else {
-                    repeatIntervalSeconds = AnnounceReceiveFromServer.calculateRepeatIntervalSeconds(repeatEntries);
-                }
-
-                sendUpdatePacket(announceTile.getPos(), seconds, selectedPlatforms, triggerEntries, repeatEntries, volume, range, currentAttenuationType, boundingBoxEnabled, startX, startY, startZ, endX, endY, endZ, triggerMode, excludePlayersAbove, repeatIntervalSeconds);
-
-                announceTile.setSeconds(seconds);
-                announceTile.setSelectedPlatformIds(selectedPlatforms);
-                announceTile.setAnnouncementEntries(triggerEntries);
-                announceTile.setRepeatEntries(repeatEntries);
-                announceTile.setRepeatIntervalSeconds(repeatIntervalSeconds);
-                announceTile.setSoundVolume(volume);
-                announceTile.setSoundRange(range);
-                announceTile.setAttenuationType(currentAttenuationType);
-                announceTile.setBoundingBoxEnabled(boundingBoxEnabled);
-                announceTile.setExcludePlayersAbove(excludePlayersAbove);
-                announceTile.setStartX(startX);
-                announceTile.setStartY(startY);
-                announceTile.setStartZ(startZ);
-                announceTile.setEndX(endX);
-                announceTile.setEndY(endY);
-                announceTile.setEndZ(endZ);
-                this.close();
-            } catch (NumberFormatException e) {
-                this.close();
-            }
-        } else {
-            this.close();
-        }
+        autoSave();
+        this.close();
     }
 
     // Auto-save current settings to server (without closing)
     private void autoSave() {
         AnnounceTile announceTile = getAnnounceTile();
-        if (announceTile != null && secondsField != null) {
+        if (announceTile != null) {
+            int seconds = announceTile.getSeconds();
             try {
-                int seconds = Integer.parseInt(secondsField.getText());
-                float volume = currentVolume;
-                int range = currentRange;
-                if (volume < 0.1f || volume > 3.0f) volume = announceTile.getSoundVolume();
-                if (range < 16 || range > 128) range = announceTile.getSoundRange();
+                if (secondsField != null && !secondsField.getText().trim().isEmpty()) {
+                    seconds = Integer.parseInt(secondsField.getText().trim());
+                }
+            } catch (NumberFormatException ignored) {}
 
-                int startX = announceTile.getStartX();
-                int startY = announceTile.getStartY();
-                int startZ = announceTile.getStartZ();
-                int endX = announceTile.getEndX();
-                int endY = announceTile.getEndY();
-                int endZ = announceTile.getEndZ();
+            float volume = currentVolume;
+            int range = currentRange;
+            if (volume < 0.1f || volume > 3.0f) volume = announceTile.getSoundVolume();
+            if (range < 16 || range > 128) range = announceTile.getSoundRange();
 
-                try {
-                    if (startXField != null && !startXField.getText().isEmpty()) startX = Integer.parseInt(startXField.getText());
-                } catch (NumberFormatException ignored) {}
-                try {
-                    if (startYField != null && !startYField.getText().isEmpty()) startY = Integer.parseInt(startYField.getText());
-                } catch (NumberFormatException ignored) {}
-                try {
-                    if (startZField != null && !startZField.getText().isEmpty()) startZ = Integer.parseInt(startZField.getText());
-                } catch (NumberFormatException ignored) {}
-                try {
-                    if (endXField != null && !endXField.getText().isEmpty()) endX = Integer.parseInt(endXField.getText());
-                } catch (NumberFormatException ignored) {}
-                try {
-                    if (endYField != null && !endYField.getText().isEmpty()) endY = Integer.parseInt(endYField.getText());
-                } catch (NumberFormatException ignored) {}
-                try {
-                    if (endZField != null && !endZField.getText().isEmpty()) endZ = Integer.parseInt(endZField.getText());
-                } catch (NumberFormatException ignored) {}
+            int startX = announceTile.getStartX();
+            int startY = announceTile.getStartY();
+            int startZ = announceTile.getStartZ();
+            int endX = announceTile.getEndX();
+            int endY = announceTile.getEndY();
+            int endZ = announceTile.getEndZ();
 
-                boolean boundingBoxEnabled = boundingBoxCheckbox != null ? boundingBoxCheckbox.isChecked() : announceTile.isBoundingBoxEnabled();
-                boolean excludePlayersAbove = excludePlayersAboveCheckbox != null ? excludePlayersAboveCheckbox.isChecked() : announceTile.isExcludePlayersAbove();
-                String triggerMode = announceTile.getTriggerMode();
+            try {
+                if (startXField != null && !startXField.getText().isEmpty()) startX = Integer.parseInt(startXField.getText().trim());
+            } catch (NumberFormatException ignored) {}
+            try {
+                if (startYField != null && !startYField.getText().isEmpty()) startY = Integer.parseInt(startYField.getText().trim());
+            } catch (NumberFormatException ignored) {}
+            try {
+                if (startZField != null && !startZField.getText().isEmpty()) startZ = Integer.parseInt(startZField.getText().trim());
+            } catch (NumberFormatException ignored) {}
+            try {
+                if (endXField != null && !endXField.getText().isEmpty()) endX = Integer.parseInt(endXField.getText().trim());
+            } catch (NumberFormatException ignored) {}
+            try {
+                if (endYField != null && !endYField.getText().isEmpty()) endY = Integer.parseInt(endYField.getText().trim());
+            } catch (NumberFormatException ignored) {}
+            try {
+                if (endZField != null && !endZField.getText().isEmpty()) endZ = Integer.parseInt(endZField.getText().trim());
+            } catch (NumberFormatException ignored) {}
 
-                List<AnnouncementEntry> triggerEntries = workingTriggerEntries.stream()
-                    .filter(entry -> !entry.isEmpty())
-                    .collect(Collectors.toList());
-                List<AnnouncementEntry> repeatEntries = workingRepeatEntries.stream()
-                    .filter(entry -> !entry.isEmpty())
-                    .collect(Collectors.toList());
-                int repeatIntervalSeconds;
+            boolean boundingBoxEnabled = boundingBoxCheckbox != null ? boundingBoxCheckbox.isChecked() : announceTile.isBoundingBoxEnabled();
+            boolean excludePlayersAbove = excludePlayersAboveCheckbox != null ? excludePlayersAboveCheckbox.isChecked() : announceTile.isExcludePlayersAbove();
+            String triggerMode = announceTile.getTriggerMode();
+
+            List<AnnouncementEntry> triggerEntries = workingTriggerEntries.stream()
+                .filter(entry -> !entry.isEmpty())
+                .collect(Collectors.toList());
+            List<AnnouncementEntry> repeatEntries = workingRepeatEntries.stream()
+                .filter(entry -> !entry.isEmpty())
+                .collect(Collectors.toList());
+
+            int repeatIntervalSeconds = announceTile.getRepeatIntervalSeconds();
+            try {
                 if (repeatIntervalField != null && !repeatIntervalField.getText().trim().isEmpty()) {
                     repeatIntervalSeconds = Math.max(1, Integer.parseInt(repeatIntervalField.getText().trim()));
                 } else {
                     repeatIntervalSeconds = AnnounceReceiveFromServer.calculateRepeatIntervalSeconds(repeatEntries);
                 }
+            } catch (NumberFormatException ignored) {}
 
-                sendUpdatePacket(announceTile.getPos(), seconds, selectedPlatforms, triggerEntries, repeatEntries, volume, range, currentAttenuationType, boundingBoxEnabled, startX, startY, startZ, endX, endY, endZ, triggerMode, excludePlayersAbove, repeatIntervalSeconds);
+            sendUpdatePacket(announceTile.getPos(), seconds, selectedPlatforms, triggerEntries, repeatEntries, volume, range, currentAttenuationType, boundingBoxEnabled, startX, startY, startZ, endX, endY, endZ, triggerMode, excludePlayersAbove, repeatIntervalSeconds);
 
-                announceTile.setSeconds(seconds);
-                announceTile.setSelectedPlatformIds(selectedPlatforms);
-                announceTile.setAnnouncementEntries(triggerEntries);
-                announceTile.setRepeatEntries(repeatEntries);
-                announceTile.setRepeatIntervalSeconds(repeatIntervalSeconds);
-                announceTile.setSoundVolume(volume);
-                announceTile.setSoundRange(range);
-                announceTile.setAttenuationType(currentAttenuationType);
-                announceTile.setBoundingBoxEnabled(boundingBoxEnabled);
-                announceTile.setExcludePlayersAbove(excludePlayersAbove);
-                announceTile.setStartX(startX);
-                announceTile.setStartY(startY);
-                announceTile.setStartZ(startZ);
-                announceTile.setEndX(endX);
-                announceTile.setEndY(endY);
-                announceTile.setEndZ(endZ);
-            } catch (NumberFormatException e) {
-            }
+            announceTile.setSeconds(seconds);
+            announceTile.setSelectedPlatformIds(selectedPlatforms);
+            announceTile.setAnnouncementEntries(triggerEntries);
+            announceTile.setRepeatEntries(repeatEntries);
+            announceTile.setRepeatIntervalSeconds(repeatIntervalSeconds);
+            announceTile.setSoundVolume(volume);
+            announceTile.setSoundRange(range);
+            announceTile.setAttenuationType(currentAttenuationType);
+            announceTile.setBoundingBoxEnabled(boundingBoxEnabled);
+            announceTile.setExcludePlayersAbove(excludePlayersAbove);
+            announceTile.setStartX(startX);
+            announceTile.setStartY(startY);
+            announceTile.setStartZ(startZ);
+            announceTile.setEndX(endX);
+            announceTile.setEndY(endY);
+            announceTile.setEndZ(endZ);
         }
     }
 
@@ -607,9 +553,9 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
 
     @Override
     public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
-        // Save on ESC key press
+        // Save AND close on ESC key press
         if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
-            autoSave();
+            saveAndClose();
             return true;
         }
         
@@ -755,28 +701,23 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
                     } catch (Exception ignored) {}
                 }
 
-                // Step 3: Load JSON sequence files from sounds folder
-                // These are custom announcement JSON files like normalsoon.json, nextstop.json, etc.
-                if (ns.equals("easyannouncement") || ns.equals("mtr")) {
-                    try {
-                        for (Identifier id : rm.findResources("sounds", path -> {
-                            String pathStr = path.getPath().toLowerCase();
-                            // Only match .json files that are NOT sounds.json (the main sounds manifest)
-                            return pathStr.endsWith(".json") && !pathStr.equals("sounds.json");
-                        }).keySet()) {
-                            if (ns.equals(id.getNamespace())) {
-                                String path = id.getPath();
-                                // Extract just the filename without extension and without "sounds/" prefix
-                                String jsonName = path.replace("sounds/", "").replace(".json", "");
-                                String namespaced = ns + ":" + jsonName;
+                // Step 3: Load JSON sequence files from sounds folder across ALL resourcepack namespaces
+                try {
+                    for (Identifier id : rm.findResources("sounds", path -> {
+                        String pathStr = path.getPath().toLowerCase();
+                        return pathStr.endsWith(".json") && !pathStr.equals("sounds.json");
+                    }).keySet()) {
+                        if (ns.equals(id.getNamespace())) {
+                            String path = id.getPath();
+                            String jsonName = path.replace("sounds/", "").replace(".json", "");
+                            String namespaced = ns + ":" + jsonName;
 
-                                if (!jsonFiles.contains(namespaced)) {
-                                    jsonFiles.add(namespaced);
-                                }
+                            if (!jsonFiles.contains(namespaced)) {
+                                jsonFiles.add(namespaced);
                             }
                         }
-                    } catch (Exception ignored) {}
-                }
+                    }
+                } catch (Exception ignored) {}
             }
         } catch (Exception ignored) {}
 
@@ -1023,6 +964,7 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
                 if (endXField != null) endXField.setText(String.valueOf(coords[3]));
                 if (endYField != null) endYField.setText(String.valueOf(coords[4]));
                 if (endZField != null) endZField.setText(String.valueOf(coords[5]));
+                autoSave();
                 
                 if (client.player != null) {
                     client.player.sendMessage(Text.translatable("gui.easyannouncement.all_positions_pasted"), false);
