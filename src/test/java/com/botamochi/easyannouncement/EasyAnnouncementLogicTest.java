@@ -1,6 +1,7 @@
 package com.botamochi.easyannouncement;
 
 import com.botamochi.easyannouncement.client.AnnounceReceiveFromServer;
+import com.botamochi.easyannouncement.client.MainScreen;
 import com.botamochi.easyannouncement.data.AnnouncementEntry;
 import com.botamochi.easyannouncement.network.AnnounceSendToClient;
 import com.botamochi.easyannouncement.tile.AnnounceTile;
@@ -59,6 +60,41 @@ class EasyAnnouncementLogicTest {
     }
 
     @Test
+    void testRouteAndTerminatingArrivalFiltering() {
+        long now = 1_700_000_000_000L;
+        List<AnnounceTile.ArrivalCandidate> arrivals = List.of(
+            new AnnounceTile.ArrivalCandidate(100L, true, now + 5_000L),   // Terminating inbound Route 100
+            new AnnounceTile.ArrivalCandidate(200L, false, now - 2_000L),  // Already departed Route 200
+            new AnnounceTile.ArrivalCandidate(200L, false, now + 15_000L), // Upcoming outbound Route 200
+            new AnnounceTile.ArrivalCandidate(300L, false, now + 20_000L)  // Upcoming outbound Route 300
+        );
+
+        // 1. Trigger mode with no route filter: skips terminating inbound Route 100 because non-terminating routes exist
+        List<AnnounceTile.ArrivalCandidate> triggerAll = AnnounceTile.filterArrivalCandidates(arrivals, List.of(), now, false);
+        assertEquals(3, triggerAll.size());
+        assertTrue(triggerAll.stream().noneMatch(a -> a.terminating));
+
+        // 2. Trigger mode filtered to ONLY Route 300: ignores Route 100 & Route 200 on shared platform
+        List<AnnounceTile.ArrivalCandidate> triggerRoute300 = AnnounceTile.filterArrivalCandidates(arrivals, List.of(300L), now, false);
+        assertEquals(1, triggerRoute300.size());
+        assertEquals(300L, triggerRoute300.get(0).routeId);
+
+        // 3. Repeat mode: skips terminating AND skips already-departed (now - 2000ms)
+        List<AnnounceTile.ArrivalCandidate> repeatAll = AnnounceTile.filterArrivalCandidates(arrivals, List.of(), now, true);
+        assertEquals(2, repeatAll.size());
+        assertEquals(200L, repeatAll.get(0).routeId);
+        assertEquals(now + 15_000L, repeatAll.get(0).departureMs);
+
+        // 4. Dedicated alighting-only platform (100% terminating): still allowed for trigger!
+        List<AnnounceTile.ArrivalCandidate> onlyTerminating = List.of(
+            new AnnounceTile.ArrivalCandidate(100L, true, now + 5_000L)
+        );
+        List<AnnounceTile.ArrivalCandidate> triggerAlighOnly = AnnounceTile.filterArrivalCandidates(onlyTerminating, List.of(), now, false);
+        assertEquals(1, triggerAlighOnly.size());
+        assertTrue(triggerAlighOnly.get(0).terminating);
+    }
+
+    @Test
     void testLocalTimezoneHhMmHongKongVsUtc() {
         // 2026-06-01 01:30:00 UTC == 09:30:00 Asia/Hong_Kong (UTC+8)
         long epochMs = ZonedDateTime.of(2026, 6, 1, 1, 30, 0, 0, ZoneId.of("UTC")).toInstant().toEpochMilli();
@@ -75,32 +111,24 @@ class EasyAnnouncementLogicTest {
     void testWorldCoordinateBoundingBoxRangeAndExcludeAbove() {
         BlockPos blockPos = new BlockPos(1500, 70, -2300);
 
-        // World coordinates from /ea1 and /ea2 (reversed start > end to test normalization)
         int startX = 1510, startY = 75, startZ = -2290;
         int endX = 1490, endY = 68, endZ = -2310;
 
-        // Player inside bounding box, including upper block face (1510.8 is inside block 1510 -> maxX + 1.0 = 1511.0)
         assertTrue(AnnounceTile.isPointInConfiguredRange(
             1510.8, 70.0, -2300.5, 70,
             blockPos, 64, false, true,
             startX, startY, startZ, endX, endY, endZ
         ));
-
-        // Player outside bounding box even though within soundRange
         assertFalse(AnnounceTile.isPointInConfiguredRange(
             1515.0, 70.0, -2300.5, 70,
             blockPos, 64, false, true,
             startX, startY, startZ, endX, endY, endZ
         ));
-
-        // Player outside soundRange even though inside bounding box
         assertFalse(AnnounceTile.isPointInConfiguredRange(
             1500.5, 70.0, -2300.5, 70,
             new BlockPos(1400, 70, -2300), 64, false, true,
             1300, 60, -2400, 1600, 80, -2200
         ));
-
-        // Exclude players above block (playerBlockY > blockPos.getY())
         assertTrue(AnnounceTile.isPointInConfiguredRange(
             1500.5, 70.0, -2300.5, 70,
             blockPos, 64, true, false,
@@ -114,34 +142,35 @@ class EasyAnnouncementLogicTest {
     }
 
     @Test
-    void testConfigPacketRoundTripPreservesSecondsAndUtf8() {
+    void testConfigPacketRoundTripPreservesSecondsRoutesAndUtf8() {
         PacketByteBuf buf = new PacketByteBuf(Unpooled.buffer());
         BlockPos pos = new BlockPos(123, 64, -456);
         List<Long> platforms = List.of(1000000000001L, 2000000000002L);
+        List<Long> routes = List.of(3000000000003L, 4000000000004L);
         List<AnnouncementEntry> triggers = List.of(
-            new AnnouncementEntry("easyannouncement:cantonese_arrive", 0),
-            new AnnouncementEntry("easyannouncement:english_arrive", 3)
+            new AnnouncementEntry("easyannouncement:z_nrplatmusic116_012", 0),
+            new AnnouncementEntry("easyannouncement:normalsoondoors", 12)
         );
         List<AnnouncementEntry> repeats = List.of(
             new AnnouncementEntry("easyannouncement:safety_reminder", 0)
         );
 
         AnnounceSendToClient.writeConfigPayload(
-            buf, pos, 25, platforms, triggers, repeats,
+            buf, pos, 40, platforms, triggers, repeats,
             1.8F, 96, "LINEAR", true,
             100, 60, -500, 150, 80, -400,
-            "EXACT", true, 45, false
+            "EXACT", true, 40, false, routes
         );
 
         assertEquals(pos, buf.readBlockPos());
-        assertEquals(25, buf.readInt());
+        assertEquals(40, buf.readInt());
         assertArrayEquals(new long[]{1000000000001L, 2000000000002L}, buf.readLongArray());
 
         assertEquals(2, buf.readInt());
-        assertEquals("easyannouncement:cantonese_arrive", AnnounceSendToClient.readString(buf));
+        assertEquals("easyannouncement:z_nrplatmusic116_012", AnnounceSendToClient.readString(buf));
         assertEquals(0, buf.readInt());
-        assertEquals("easyannouncement:english_arrive", AnnounceSendToClient.readString(buf));
-        assertEquals(3, buf.readInt());
+        assertEquals("easyannouncement:normalsoondoors", AnnounceSendToClient.readString(buf));
+        assertEquals(12, buf.readInt());
 
         assertEquals(1, buf.readInt());
         assertEquals("easyannouncement:safety_reminder", AnnounceSendToClient.readString(buf));
@@ -159,8 +188,9 @@ class EasyAnnouncementLogicTest {
         assertEquals(-400, buf.readInt());
         assertEquals("EXACT", AnnounceSendToClient.readString(buf));
         assertTrue(buf.readBoolean());
-        assertEquals(45, buf.readInt());
+        assertEquals(40, buf.readInt());
         assertFalse(buf.readBoolean());
+        assertArrayEquals(new long[]{3000000000003L, 4000000000004L}, buf.readLongArray());
         assertEquals(0, buf.readableBytes());
         buf.release();
     }
@@ -174,40 +204,44 @@ class EasyAnnouncementLogicTest {
 
         AnnounceSendToClient.writeAnnounceStartPayload(
             buf, platforms, pos, entries,
-            "羅湖|Lo Wu", "LR507", "09", "30",
-            555555555555L, 999999999999L, 4,
-            true, "Platform 2", "東鐵綫|East Rail Line", "507", 77L
+            "羅湖|Lo Wu", "G04", "09", "30",
+            555555555555L, 999999999999L, -2,
+            true, "Platform 2", "東中線|East Central Line", "G04", 77L
         );
 
         assertEquals(pos, buf.readBlockPos());
         assertArrayEquals(new long[]{555555555555L}, buf.readLongArray());
         assertEquals(3, buf.readByte() & 0xFF);
-        assertTrue(buf.readBoolean()); // isRepeat
+        assertTrue(buf.readBoolean());
         assertEquals(1, buf.readInt());
         assertEquals("mtr:arriving", AnnounceSendToClient.readString(buf));
         assertEquals(0, buf.readInt());
         assertEquals("羅湖|Lo Wu", AnnounceSendToClient.readString(buf));
-        assertEquals("LR507", AnnounceSendToClient.readString(buf));
+        assertEquals("G04", AnnounceSendToClient.readString(buf));
         assertEquals("09", AnnounceSendToClient.readString(buf));
         assertEquals("30", AnnounceSendToClient.readString(buf));
         assertEquals(555555555555L, buf.readLong());
         assertEquals(999999999999L, buf.readLong());
-        assertEquals(4, buf.readInt());
+        assertEquals(-2, buf.readInt());
         assertEquals("Platform 2", AnnounceSendToClient.readString(buf));
-        assertEquals("東鐵綫|East Rail Line", AnnounceSendToClient.readString(buf));
-        assertEquals("507", AnnounceSendToClient.readString(buf));
+        assertEquals("東中線|East Central Line", AnnounceSendToClient.readString(buf));
+        assertEquals("G04", AnnounceSendToClient.readString(buf));
         assertEquals(77L, buf.readLong());
         assertEquals(0, buf.readableBytes());
         buf.release();
     }
 
     @Test
-    void testNbtRoundTripAndCopyBlockSameStationVsCrossStation() {
-        // Build source NBT at (100, 64, 200)
+    void testNbtRoundTripSelfHealingAndCopyBlockVerticalOrCrossStation() {
         NbtCompound nbt = new NbtCompound();
         nbt.putLongArray("PlatformId", new long[]{1111111111L, 2222222222L});
-        nbt.putInt("TimeBeforeAnnounce", 15);
-        nbt.put("AnnouncementEntries", new net.minecraft.nbt.NbtList()); // Deliberately empty (repeat-only block)
+        nbt.putLongArray("SelectedRouteIds", new long[]{7777777L});
+        nbt.putInt("TimeBeforeAnnounce", 40);
+        nbt.put("AnnouncementEntries", new net.minecraft.nbt.NbtList()); // Deliberately empty
+        nbt.putFloat("SoundVolume", 0.0F);      // Corrupted -> self-heals to 2.0F
+        nbt.putInt("SoundRange", 0);            // Corrupted -> self-heals to 64
+        nbt.putString("AttenuationType", "BAD");// Corrupted -> self-heals to LINEAR
+        nbt.putInt("RepeatIntervalSeconds", 0); // Corrupted -> self-heals to 60
         nbt.putBoolean("BoundingBoxEnabled", true);
         nbt.putInt("StartX", 90);
         nbt.putInt("StartY", 60);
@@ -219,52 +253,92 @@ class EasyAnnouncementLogicTest {
         nbt.putInt("SavedPosY", 64);
         nbt.putInt("SavedPosZ", 200);
 
-        // 1. Normal reload at same pos: everything unchanged, empty AnnouncementEntries NOT overwritten with station_bell
+        // 1. Same position: self-heals corrupted fields, keeps platforms & routes
         AnnounceTile samePosTile = AnnounceTile.createForTest(new BlockPos(100, 64, 200));
         samePosTile.readNbt(nbt);
-        assertEquals(15, samePosTile.getSeconds());
+        assertEquals(40, samePosTile.getSeconds());
         assertEquals(List.of(1111111111L, 2222222222L), samePosTile.getSelectedPlatformIds());
+        assertEquals(List.of(7777777L), samePosTile.getSelectedRouteIds());
         assertTrue(samePosTile.getAnnouncementEntries().isEmpty());
-        assertEquals(90, samePosTile.getStartX());
+        assertEquals(2.0F, samePosTile.getSoundVolume(), 0.001F);
+        assertEquals(64, samePosTile.getSoundRange());
+        assertEquals("LINEAR", samePosTile.getAttenuationType());
+        assertEquals(60, samePosTile.getRepeatIntervalSeconds());
 
-        // 2. Copy within same station (+20 X, +0 Y, -10 Z): keeps platforms AND shifts bounding box!
-        AnnounceTile sameStationCopy = AnnounceTile.createForTest(new BlockPos(120, 64, 190));
-        sameStationCopy.readNbt(nbt);
-        assertEquals(List.of(1111111111L, 2222222222L), sameStationCopy.getSelectedPlatformIds());
-        assertEquals(110, sameStationCopy.getStartX());
-        assertEquals(180, sameStationCopy.getStartZ());
-        assertEquals(130, sameStationCopy.getEndX());
-        assertEquals(200, sameStationCopy.getEndZ());
+        // 2. Copy along same platform (+20 X, +0 Y, -10 Z -> dist^2=500 <= 1024, |dy|<=6): keeps platforms & routes, shifts box
+        AnnounceTile samePlatformCopy = AnnounceTile.createForTest(new BlockPos(120, 64, 190));
+        samePlatformCopy.readNbt(nbt);
+        assertEquals(List.of(1111111111L, 2222222222L), samePlatformCopy.getSelectedPlatformIds());
+        assertEquals(List.of(7777777L), samePlatformCopy.getSelectedRouteIds());
+        assertEquals(110, samePlatformCopy.getStartX());
+        assertEquals(180, samePlatformCopy.getStartZ());
 
-        // 3. Copy to a DIFFERENT station (+500 X): clears old station platforms for auto-detect AND shifts bounding box!
-        AnnounceTile crossStationCopy = AnnounceTile.createForTest(new BlockPos(600, 64, 200));
-        crossStationCopy.readNbt(nbt);
-        assertTrue(crossStationCopy.getSelectedPlatformIds().isEmpty());
-        assertEquals(590, crossStationCopy.getStartX());
-        assertEquals(610, crossStationCopy.getEndX());
+        // 3. Copy to different floor/level (+0 X, -12 Y -> |dy| > 6): clears BOTH platforms & routes!
+        AnnounceTile lowerLevelCopy = AnnounceTile.createForTest(new BlockPos(100, 52, 200));
+        lowerLevelCopy.readNbt(nbt);
+        assertTrue(lowerLevelCopy.getSelectedPlatformIds().isEmpty());
+        assertTrue(lowerLevelCopy.getSelectedRouteIds().isEmpty());
+        assertEquals(48, lowerLevelCopy.getStartY());
+
+        // 4. Copy >32 blocks horizontally (+50 X): clears BOTH platforms & routes!
+        AnnounceTile otherStationCopy = AnnounceTile.createForTest(new BlockPos(150, 64, 200));
+        otherStationCopy.readNbt(nbt);
+        assertTrue(otherStationCopy.getSelectedPlatformIds().isEmpty());
+        assertTrue(otherStationCopy.getSelectedRouteIds().isEmpty());
+        assertEquals(140, otherStationCopy.getStartX());
     }
 
     @Test
-    void testVariableFormattingAndIdentifierSanitization() {
-        // Multi-platform track number uses chosenPlatformId (Platform 2), NOT platformIds.get(0)
+    void testExtractEnglishNoSpaceMtr4DoublePipeThreeLangAndHyphenRemoval() {
+        // MTR 4 || hidden subtitle stripping
+        assertEquals("eastcentralline", AnnounceReceiveFromServer.extractEnglishNoSpace("East Central Line||South Mountain"));
+        assertEquals("eastcentralline", AnnounceReceiveFromServer.extractEnglishNoSpace("東中線|East Central Line||快速 往南山"));
+        assertEquals("", AnnounceReceiveFromServer.extractEnglishNoSpace("東中線||South Mountain"));
+        assertEquals("g04", AnnounceReceiveFromServer.extractEnglishNoSpace("G04||Hillford"));
+
+        // 3-language pipes & CJK with digits
+        assertEquals("eastcentralline", AnnounceReceiveFromServer.extractEnglishNoSpace("東中線|东中线|East Central Line"));
+        assertEquals("kimizaki", AnnounceReceiveFromServer.extractEnglishNoSpace("君崎|きみざき|Kimizaki"));
+        assertEquals("line1", AnnounceReceiveFromServer.extractEnglishNoSpace("1號綫|Line 1||Up"));
+        assertEquals("eastrailline", AnnounceReceiveFromServer.extractEnglishNoSpace("東鐵綫|East Rail Line|Express"));
+
+        // Hyphen '-' removal explicitly confirmed as desired behavior
+        assertEquals("islandmid", AnnounceReceiveFromServer.extractEnglishNoSpace("中島|Island-Mid"));
+    }
+
+    @Test
+    void testMultiEntryTimingOffsetNoDoubleWait() {
+        long taskStart = 100_000L;
+        // Entry 1 (delay=0, 12s music) finishes at taskStart + 12_000ms
+        long afterMusic = taskStart + 12_000L;
+
+        // Entry 2 (delay=12) -> remaining wait at t=12s is 0ms (starts immediately at t=12s, NOT t=24s!)
+        assertEquals(0L, AnnounceReceiveFromServer.computeRemainingEntryWaitMs(taskStart, 12, afterMusic));
+
+        // Entry 2 (delay=15) -> remaining wait at t=12s is 3000ms (starts at t=15s)
+        assertEquals(3_000L, AnnounceReceiveFromServer.computeRemainingEntryWaitMs(taskStart, 15, afterMusic));
+
+        // Entry 2 (delay=0) -> remaining wait at t=12s is 0ms (waited for Entry 1 to finish -> no overlap)
+        assertEquals(0L, AnnounceReceiveFromServer.computeRemainingEntryWaitMs(taskStart, 0, afterMusic));
+    }
+
+    @Test
+    void testVariableFormattingAndClipboardParsing() {
         List<Long> selected = List.of(101L, 202L);
         assertEquals("2", AnnounceReceiveFromServer.getTrackNumber(selected, 202L, "Platform 2"));
         assertEquals("2", AnnounceReceiveFromServer.getTrackNumber(selected, 202L, ""));
 
-        // Pipe-format extraction & Identifier sanitization
         String path = AnnounceReceiveFromServer.formatSoundPath(
             "cnr:announce/($route)_to_($boundfor)_p($track)_($routetype)_($hh)($mm)_($currentstation)_($nextstation)",
-            "2",
-            "Platform 2",
-            "羅湖|Lo Wu",
-            "LR 507",
-            "東鐵綫|East Rail Line|Express",
-            "09",
-            "30",
-            "admiralty",
-            "exhibitioncentre"
+            "2", "Platform 2", "羅湖|Lo Wu", "G04||Hillford", "東鐵綫|East Rail Line||Express",
+            "09", "30", "admiralty", "exhibitioncentre"
         );
-        assertEquals("cnr:announce/eastrailline_to_lowu_p2_lr507_0930_admiralty_exhibitioncentre", path);
+        assertEquals("cnr:announce/eastrailline_to_lowu_p2_g04_0930_admiralty_exhibitioncentre", path);
         assertEquals("mtr:validpath/123-abc.ogg", AnnounceReceiveFromServer.sanitizeSoundIdentifier("MTR:Valid Path/123-ABC.ogg!?"));
+
+        assertArrayEquals(new int[]{10, 64, -20, 30, 80, 40}, MainScreen.parseAllPositions("10, 64, -20, 30, 80, 40"));
+        assertArrayEquals(new int[]{10, 64, -20, 30, 80, 40}, MainScreen.parseAllPositions("10,64,-20 30,80,40"));
+        assertArrayEquals(new int[]{5, 64, -8, 5, 64, -8}, MainScreen.parseAllPositions("5 64 -8"));
+        assertNull(MainScreen.parseAllPositions("bad"));
     }
 }

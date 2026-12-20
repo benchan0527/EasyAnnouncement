@@ -12,6 +12,8 @@ import net.minecraft.network.PacketByteBuf;
 import net.minecraft.text.Text;
 import net.minecraft.util.math.BlockPos;
 import org.mtr.core.data.Platform;
+import org.mtr.core.data.SimplifiedRoute;
+import org.mtr.core.data.SimplifiedRoutePlatform;
 import org.mtr.core.data.Station;
 import org.mtr.mod.Init;
 import org.mtr.mod.InitClient;
@@ -113,7 +115,7 @@ public class PlatformSelectionScreen extends Screen {
                 Set<Long> addedIds = new HashSet<>();
                 int[] yOffsets = {0, -1, -2, -3, -4, 1, 2};
                 for (int dy : yOffsets) {
-                    InitClient.findClosePlatform(basePos.up(dy), 50, p -> {
+                    InitClient.findClosePlatform(basePos.up(dy), 20, p -> {
                         long pid = p.getId();
                         if (addedIds.add(pid)) {
                             String stName = (p.area != null && p.area.getName() != null) ? p.area.getName() : "Nearby";
@@ -130,6 +132,12 @@ public class PlatformSelectionScreen extends Screen {
             if (mtrPlatforms.isEmpty()) {
                 showNoNearbyMessage = true;
             } else {
+                // Purge any hidden stale PlatformIds from other stations (e.g. copied blocks)
+                Set<Long> visibleIds = new HashSet<>();
+                for (MTRPlatformInfo info : mtrPlatforms) {
+                    visibleIds.add(info.platformId);
+                }
+                selectedPlatforms.retainAll(visibleIds);
                 mtrPlatforms.sort(Comparator.comparing(p -> p.platformDisplayName));
             }
         } catch (Throwable t) {
@@ -219,14 +227,38 @@ public class PlatformSelectionScreen extends Screen {
 
     private void saveSelectionAndClose() {
         List<Long> newList = new ArrayList<>(selectedPlatforms);
+        List<Long> survivingRoutes = new ArrayList<>();
+        if (client != null && client.world != null && client.world.getBlockEntity(blockPos) instanceof AnnounceTile tile) {
+            List<Long> existingRoutes = tile.getSelectedRouteIds();
+            if (!existingRoutes.isEmpty() && !newList.isEmpty()) {
+                Set<Long> newPlatformSet = new HashSet<>(newList);
+                MinecraftClientData data = MinecraftClientData.getInstance();
+                if (data != null && !data.simplifiedRoutes.isEmpty()) {
+                    for (Long rid : existingRoutes) {
+                        SimplifiedRoute route = data.simplifiedRouteIdMap.get(rid.longValue());
+                        if (route != null) {
+                            for (SimplifiedRoutePlatform rp : route.getPlatforms()) {
+                                if (newPlatformSet.contains(rp.getPlatformId())) {
+                                    survivingRoutes.add(rid);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    survivingRoutes.addAll(existingRoutes);
+                }
+            }
+            tile.setSelectedPlatformIds(newList);
+            tile.setSelectedRouteIds(survivingRoutes);
+        }
+
         PacketByteBuf buf = PacketByteBufs.create();
         buf.writeBlockPos(blockPos);
         buf.writeLongArray(newList.stream().mapToLong(Long::longValue).toArray());
+        buf.writeLongArray(survivingRoutes.stream().mapToLong(Long::longValue).toArray());
         ClientPlayNetworking.send(AnnounceSendToClient.PLATFORM_SELECTION_ID, buf);
 
-        if (client != null && client.world != null && client.world.getBlockEntity(blockPos) instanceof AnnounceTile tile) {
-            tile.setSelectedPlatformIds(newList);
-        }
         close();
     }
 

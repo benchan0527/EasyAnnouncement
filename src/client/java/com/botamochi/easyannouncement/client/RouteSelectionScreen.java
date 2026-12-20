@@ -34,6 +34,7 @@ public class RouteSelectionScreen extends Screen {
     // Use Long (64-bit) instead of Integer so MTR route IDs are NEVER truncated!
     private final Set<Long> selectedRouteIds = new HashSet<>();
     private final List<Long> preselectedPlatformIds;
+    private final List<Long> preselectedRouteIds;
     private final boolean selectAllMode;
 
     private int scrollOffset = 0;
@@ -63,18 +64,23 @@ public class RouteSelectionScreen extends Screen {
     }
 
     public RouteSelectionScreen(BlockPos blockPos, List<Long> preselectedPlatformIds) {
-        this(null, blockPos, preselectedPlatformIds, false);
+        this(null, blockPos, preselectedPlatformIds, List.of(), false);
     }
 
     public RouteSelectionScreen(Screen parent, BlockPos blockPos, List<Long> preselectedPlatformIds) {
-        this(parent, blockPos, preselectedPlatformIds, false);
+        this(parent, blockPos, preselectedPlatformIds, List.of(), false);
     }
 
     public RouteSelectionScreen(Screen parent, BlockPos blockPos, List<Long> preselectedPlatformIds, boolean forceSelectAll) {
+        this(parent, blockPos, preselectedPlatformIds, List.of(), forceSelectAll);
+    }
+
+    public RouteSelectionScreen(Screen parent, BlockPos blockPos, List<Long> preselectedPlatformIds, List<Long> preselectedRouteIds, boolean forceSelectAll) {
         super(Text.translatable("gui.easyannouncement.route_selection"));
         this.parent = parent;
         this.blockPos = blockPos;
         this.preselectedPlatformIds = preselectedPlatformIds != null ? new ArrayList<>(preselectedPlatformIds) : new ArrayList<>();
+        this.preselectedRouteIds = preselectedRouteIds != null ? new ArrayList<>(preselectedRouteIds) : new ArrayList<>();
         this.selectAllMode = forceSelectAll;
     }
 
@@ -82,8 +88,16 @@ public class RouteSelectionScreen extends Screen {
     protected void init() {
         super.init();
         loadMTRRoutes();
+        selectedRouteIds.clear();
 
-        if (!preselectedPlatformIds.isEmpty()) {
+        if (!preselectedRouteIds.isEmpty()) {
+            Set<Long> savedSet = new HashSet<>(preselectedRouteIds);
+            for (MTRRouteEntry entry : mtrRoutes) {
+                if (savedSet.contains(entry.routeId)) {
+                    selectedRouteIds.add(entry.routeId);
+                }
+            }
+        } else if (!preselectedPlatformIds.isEmpty()) {
             for (MTRRouteEntry entry : mtrRoutes) {
                 for (long pid : entry.servedPlatformIds) {
                     if (preselectedPlatformIds.contains(pid)) {
@@ -114,17 +128,25 @@ public class RouteSelectionScreen extends Screen {
 
             Set<Long> candidatePlatformIds = new HashSet<>();
             String fallbackStationName = "";
+            Station localStation = findStationAtPosition();
+            org.mtr.mapping.holder.BlockPos basePos = Init.newBlockPos(blockPos.getX(), blockPos.getY(), blockPos.getZ());
 
             if (!preselectedPlatformIds.isEmpty()) {
-                candidatePlatformIds.addAll(preselectedPlatformIds);
-            } else {
-                Station station = findStationAtPosition();
-                if (station == null) {
-                    showNoNearbyMessage = true;
-                    return;
+                for (long pid : preselectedPlatformIds) {
+                    if (localStation != null && !data.platforms.isEmpty()) {
+                        Platform p = data.platformIdMap.get(pid);
+                        if (p == null) continue; // Ignore distant station platform not even in client radius
+                        if (p.area != null && p.area.getId() != localStation.getId()
+                            && !p.closeTo(Init.blockPosToPosition(basePos), 64)) {
+                            continue;
+                        }
+                    }
+                    candidatePlatformIds.add(pid);
                 }
-                fallbackStationName = station.getName() != null ? station.getName() : "Unknown Station";
-                for (Platform p : station.savedRails) {
+            }
+            if (candidatePlatformIds.isEmpty() && localStation != null) {
+                fallbackStationName = localStation.getName() != null ? localStation.getName() : "Unknown Station";
+                for (Platform p : localStation.savedRails) {
                     candidatePlatformIds.add(p.getId());
                 }
             }
@@ -258,11 +280,13 @@ public class RouteSelectionScreen extends Screen {
     }
 
     private void saveSelectionAndClose() {
-        // Compute ONLY platforms served by the selected routes (so unchecking routes actually filters!)
+        // Save BOTH filtered platforms AND exact selectedRouteIds so shared platforms only trigger selected routes!
         Set<Long> filteredPlatforms = new HashSet<>();
+        List<Long> finalRouteIds = new ArrayList<>();
         for (MTRRouteEntry entry : mtrRoutes) {
             if (selectedRouteIds.contains(entry.routeId)) {
                 filteredPlatforms.addAll(entry.servedPlatformIds);
+                finalRouteIds.add(entry.routeId);
             }
         }
 
@@ -270,10 +294,12 @@ public class RouteSelectionScreen extends Screen {
         PacketByteBuf buf = PacketByteBufs.create();
         buf.writeBlockPos(blockPos);
         buf.writeLongArray(finalPlatformIds.stream().mapToLong(Long::longValue).toArray());
+        buf.writeLongArray(finalRouteIds.stream().mapToLong(Long::longValue).toArray());
         ClientPlayNetworking.send(AnnounceSendToClient.PLATFORM_SELECTION_ID, buf);
 
         if (client != null && client.world != null && client.world.getBlockEntity(blockPos) instanceof AnnounceTile tile) {
             tile.setSelectedPlatformIds(finalPlatformIds);
+            tile.setSelectedRouteIds(finalRouteIds);
         }
         close();
     }

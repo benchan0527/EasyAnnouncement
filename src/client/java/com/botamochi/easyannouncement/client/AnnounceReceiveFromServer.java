@@ -132,15 +132,37 @@ public class AnnounceReceiveFromServer {
             boolean excludePlayersAbove = buf.readBoolean();
             int repeatIntervalSeconds = buf.readInt();
             boolean needsLegacyMigration = buf.readableBytes() >= 1 && buf.readBoolean();
+            List<Long> selectedRoutes = new ArrayList<>();
+            boolean hasRoutes = false;
+            if (buf.readableBytes() >= 1) {
+                try {
+                    long[] routeIds = buf.readLongArray();
+                    for (long rid : routeIds) {
+                        selectedRoutes.add(rid);
+                    }
+                    hasRoutes = true;
+                } catch (Exception ignored) {}
+            }
+            final boolean finalHasRoutes = hasRoutes;
 
             client.execute(() -> {
                 if (client.world != null && client.world.getBlockEntity(pos) instanceof AnnounceTile tile) {
-                    tile.receiveConfigUpdate(
-                        seconds, selectedPlatforms, entries, repeatEntries,
-                        volume, range, attenuationType, boundingBoxEnabled,
-                        startX, startY, startZ, endX, endY, endZ,
-                        triggerMode, excludePlayersAbove, repeatIntervalSeconds, needsLegacyMigration
-                    );
+                    if (finalHasRoutes) {
+                        tile.receiveConfigUpdate(
+                            seconds, selectedPlatforms, entries, repeatEntries,
+                            volume, range, attenuationType, boundingBoxEnabled,
+                            startX, startY, startZ, endX, endY, endZ,
+                            triggerMode, excludePlayersAbove, repeatIntervalSeconds, needsLegacyMigration,
+                            selectedRoutes
+                        );
+                    } else {
+                        tile.receiveConfigUpdate(
+                            seconds, selectedPlatforms, entries, repeatEntries,
+                            volume, range, attenuationType, boundingBoxEnabled,
+                            startX, startY, startZ, endX, endY, endZ,
+                            triggerMode, excludePlayersAbove, repeatIntervalSeconds, needsLegacyMigration
+                        );
+                    }
                 }
 
                 ClientBlockConfig cfg = new ClientBlockConfig();
@@ -253,13 +275,56 @@ public class AnnounceReceiveFromServer {
     }
 
     // ========================================================================
-    // DIRECT MTR 4 PLATFORM AUTO-DETECTION (NO REFLECTION)
+    // DIRECT MTR 4 PLATFORM AUTO-DETECTION (STATION-CONSTRAINED, NO REFLECTION)
     // ========================================================================
     public static List<Long> detectNearbyPlatforms(BlockPos pos) {
         List<Long> platformIds = new ArrayList<>();
         try {
             org.mtr.mapping.holder.BlockPos basePos = Init.newBlockPos(pos.getX(), pos.getY(), pos.getZ());
+            Station station = InitClient.findStation(basePos);
+            if (station == null) {
+                station = InitClient.findStation(basePos.down(4));
+            }
+
             int[] yOffsets = {0, -1, -2, -3, -4, 1, 2};
+            if (station != null && !station.savedRails.isEmpty()) {
+                final long stationId = station.getId();
+                // 1. Prefer closest platform within 12 blocks belonging to THIS station
+                for (int dy : yOffsets) {
+                    InitClient.findClosePlatform(basePos.up(dy), 12, platform -> {
+                        if (platform.area != null && platform.area.getId() == stationId) {
+                            long id = platform.getId();
+                            if (id != 0L && !platformIds.contains(id)) {
+                                platformIds.add(id);
+                            }
+                        }
+                    });
+                    if (!platformIds.isEmpty()) {
+                        return platformIds;
+                    }
+                }
+                // 2. Fallback: pick the single closest platform inside THIS station by midpoint distance
+                Platform closest = null;
+                double closestDistSq = Double.MAX_VALUE;
+                for (Platform p : station.savedRails) {
+                    if (p == null || p.getId() == 0L) continue;
+                    org.mtr.core.data.Position mid = p.getMidPosition();
+                    double dx = mid.getX() - pos.getX();
+                    double dy = mid.getY() - pos.getY();
+                    double dz = mid.getZ() - pos.getZ();
+                    double distSq = dx * dx + dy * dy + dz * dz;
+                    if (distSq < closestDistSq) {
+                        closestDistSq = distSq;
+                        closest = p;
+                    }
+                }
+                if (closest != null) {
+                    platformIds.add(closest.getId());
+                    return platformIds;
+                }
+            }
+
+            // 3. Outside any station area: search within 10 blocks
             for (int dy : yOffsets) {
                 InitClient.findClosePlatform(basePos.up(dy), 10, platform -> {
                     long id = platform.getId();
@@ -271,21 +336,51 @@ public class AnnounceReceiveFromServer {
                     return platformIds;
                 }
             }
-            // Fallback: check station at this position
-            Station station = InitClient.findStation(basePos);
-            if (station == null) {
-                station = InitClient.findStation(basePos.down(4));
-            }
-            if (station != null && !station.savedRails.isEmpty()) {
-                Platform first = station.savedRails.iterator().next();
-                if (first != null && first.getId() != 0L) {
-                    platformIds.add(first.getId());
-                }
-            }
         } catch (Throwable t) {
             LOGGER.debug("[EasyAnnouncement] detectNearbyPlatforms failed: {}", t.getMessage());
         }
         return platformIds;
+    }
+
+    /**
+     * Suppress stale cross-station announcements (e.g. from previously copied blocks that still
+     * hold another distant station's PlatformId).
+     */
+    private static boolean isPlatformValidForBlock(BlockPos pos, long chosenPlatformId, int soundRange) {
+        if (chosenPlatformId == -1L) return true;
+        try {
+            MinecraftClientData data = MinecraftClientData.getInstance();
+            if (data == null || data.platforms.isEmpty()) {
+                // MTR client cache not yet populated after login -> allow
+                return true;
+            }
+            Platform p = data.platformIdMap.get(chosenPlatformId);
+            if (p == null) {
+                // Platform is completely outside MTR's client sync radius around the player -> distant station!
+                return false;
+            }
+            org.mtr.mapping.holder.BlockPos mtrPos = Init.newBlockPos(pos.getX(), pos.getY(), pos.getZ());
+            Station blockStation = InitClient.findStation(mtrPos);
+            if (blockStation == null) {
+                blockStation = InitClient.findStation(mtrPos.down(4));
+            }
+            if (blockStation != null && p.area != null && p.area.getId() != blockStation.getId()) {
+                double maxAllowedDist = Math.max(soundRange, 64);
+                if (!p.closeTo(Init.blockPosToPosition(mtrPos), maxAllowedDist)) {
+                    return false;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return true;
+    }
+
+    /**
+     * Pure timing helper: computes remaining wait time for an entry whose delaySeconds
+     * is an offset from taskStartTimeMs, while never producing negative waits.
+     */
+    public static long computeRemainingEntryWaitMs(long taskStartTimeMs, int delaySeconds, long nowMs) {
+        long targetTimeMs = taskStartTimeMs + (Math.max(0, delaySeconds) * 1000L);
+        return Math.max(0L, targetTimeMs - nowMs);
     }
 
     // ========================================================================
@@ -331,6 +426,9 @@ public class AnnounceReceiveFromServer {
 
         ClientBlockConfig cfg = resolveConfig(client, pos);
         if (!isPlayerInRange(client, pos, cfg)) {
+            return;
+        }
+        if (!isPlatformValidForBlock(pos, context.chosenPlatformId, cfg.soundRange)) {
             return;
         }
 
@@ -390,21 +488,22 @@ public class AnnounceReceiveFromServer {
 
         Thread worker = new Thread(() -> {
             boolean completedNormally = false;
+            final long taskStartTime = System.currentTimeMillis();
             try {
-                // Play each entry SEQUENTIALLY (respecting entry.delaySeconds before each entry)
+                // Play each entry SEQUENTIALLY (no overlap) while interpreting delaySeconds as offset from taskStartTime
                 for (AnnouncementEntry entry : task.entries) {
                     if (Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen) break;
+                    if (!isPlayerInRange(client, pos, cfg)) break;
                     if (entry.isEmpty()) continue;
 
-                    long delayMs = Math.max(0, entry.getDelaySeconds()) * 1000L;
-                    if (delayMs > 0) {
-                        long endWait = System.currentTimeMillis() + delayMs;
-                        while (System.currentTimeMillis() < endWait) {
-                            if (Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen) break;
-                            Thread.sleep(Math.min(50L, Math.max(1L, endWait - System.currentTimeMillis())));
-                        }
+                    long remainingMs;
+                    while ((remainingMs = computeRemainingEntryWaitMs(taskStartTime, entry.getDelaySeconds(), System.currentTimeMillis())) > 0) {
+                        if (Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen) break;
+                        if (!isPlayerInRange(client, pos, cfg)) break;
+                        Thread.sleep(Math.min(50L, remainingMs));
                     }
                     if (Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen) break;
+                    if (!isPlayerInRange(client, pos, cfg)) break;
 
                     List<SoundData> soundDataList = loadAnnouncementSequence(entry.getJsonName(), task.context);
                     if (soundDataList.isEmpty()) continue;
@@ -441,10 +540,14 @@ public class AnnounceReceiveFromServer {
                         ctrl.activeThread = null;
                         ctrl.activeSound = null;
 
-                        QueuedAnnouncement next = ctrl.triggerQueue.pollFirst();
-                        if (next != null) {
-                            ClientBlockConfig nextCfg = resolveConfig(client, pos);
-                            startTaskLocked(client, pos, ctrl, next, nextCfg);
+                        ClientBlockConfig nextCfg = resolveConfig(client, pos);
+                        QueuedAnnouncement next;
+                        while ((next = ctrl.triggerQueue.pollFirst()) != null) {
+                            if (isPlayerInRange(client, pos, nextCfg)
+                                && isPlatformValidForBlock(pos, next.context.chosenPlatformId, nextCfg.soundRange)) {
+                                startTaskLocked(client, pos, ctrl, next, nextCfg);
+                                break;
+                            }
                         }
                     }
                 }
@@ -464,6 +567,7 @@ public class AnnounceReceiveFromServer {
 
         for (SoundData soundData : soundDataList) {
             if (Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen) return;
+            if (!isPlayerInRange(client, pos, cfg)) return;
 
             Identifier soundId = soundData.soundPath.contains(":")
                 ? Identifier.tryParse(soundData.soundPath)
@@ -495,7 +599,7 @@ public class AnnounceReceiveFromServer {
 
             long start = System.currentTimeMillis();
             while (ctrl.generation.get() == myGen) {
-                if (Thread.currentThread().isInterrupted()) {
+                if (Thread.currentThread().isInterrupted() || !isPlayerInRange(client, pos, cfg)) {
                     client.execute(() -> soundManager.stop(instance));
                     return;
                 }
@@ -557,15 +661,22 @@ public class AnnounceReceiveFromServer {
                 SoundInstance.AttenuationType.LINEAR, sx, sy, sz, false
             );
         } else {
-            double dist = 0.0;
-            if (client.player != null) {
-                dist = client.player.getPos().distanceTo(new Vec3d(sx, sy, sz));
+            Vec3d target = new Vec3d(sx, sy, sz);
+            if (client.player == null) {
+                return new PositionedSoundInstance(
+                    soundId, SoundCategory.MASTER, volume, 1.0F, random, false, 0,
+                    SoundInstance.AttenuationType.LINEAR, sx, sy, sz, false
+                );
             }
+            Vec3d pPos = client.player.getPos();
+            double dist = pPos.distanceTo(target);
             if (dist > range) return null;
             float attenuatedGain = Math.max(0.02F, volume * (1.0F - (float) (dist / range)));
+            // Keep true 3D directional positioning toward the speaker block instead of head-locked (0,0,0)
+            Vec3d soundPos = dist > 1.0 ? pPos.add(target.subtract(pPos).normalize()) : target;
             return new PositionedSoundInstance(
                 soundId, SoundCategory.MASTER, attenuatedGain, 1.0F, random, false, 0,
-                SoundInstance.AttenuationType.NONE, 0.0, 0.0, 0.0, true
+                SoundInstance.AttenuationType.LINEAR, soundPos.x, soundPos.y, soundPos.z, false
             );
         }
     }
@@ -773,13 +884,8 @@ public class AnnounceReceiveFromServer {
             MinecraftClientData data = MinecraftClientData.getInstance();
             if (data != null && effectivePlatformId != -1L) {
                 Platform platform = data.platformIdMap.get(effectivePlatformId);
-                if (platform != null) {
-                    if (platform.area != null && platform.area.getName() != null && !platform.area.getName().isEmpty()) {
-                        return extractEnglishNoSpace(platform.area.getName());
-                    }
-                    if (platform.getName() != null && !platform.getName().isEmpty()) {
-                        return extractEnglishNoSpace(platform.getName());
-                    }
+                if (platform != null && platform.area != null && platform.area.getName() != null && !platform.area.getName().isEmpty()) {
+                    return extractEnglishNoSpace(platform.area.getName());
                 }
                 if (context.chosenRouteId != -1L) {
                     SimplifiedRoute route = data.simplifiedRouteIdMap.get(context.chosenRouteId);
@@ -793,18 +899,31 @@ public class AnnounceReceiveFromServer {
                         }
                     }
                 }
+                if (platform != null && platform.getName() != null && !platform.getName().isEmpty()) {
+                    return extractEnglishNoSpace(platform.getName());
+                }
             }
         } catch (Throwable ignored) {}
         return "station_unknown";
     }
 
     private static String getNextStationName(AnnouncementContext context, long effectivePlatformId) {
+        if (context.chosenCurrentStationIndex == -2) {
+            return "terminating";
+        }
         try {
             MinecraftClientData data = MinecraftClientData.getInstance();
             if (data != null && context.chosenRouteId != -1L && effectivePlatformId != -1L) {
                 SimplifiedRoute route = data.simplifiedRouteIdMap.get(context.chosenRouteId);
-                if (route != null) {
-                    int idx = route.getPlatformIndex(effectivePlatformId);
+                if (route != null && !route.getPlatforms().isEmpty()) {
+                    int idx = -1;
+                    // On loop/circular routes, prefer a non-terminal stop index when not terminating
+                    for (int i = 0; i < route.getPlatforms().size() - 1; i++) {
+                        if (route.getPlatforms().get(i).getPlatformId() == effectivePlatformId) {
+                            idx = i;
+                            break;
+                        }
+                    }
                     if (idx >= 0 && idx + 1 < route.getPlatforms().size()) {
                         String nextSt = route.getPlatforms().get(idx + 1).getStationName();
                         if (nextSt != null && !nextSt.isEmpty()) {
@@ -856,15 +975,42 @@ public class AnnounceReceiveFromServer {
 
     public static String extractEnglishNoSpace(String text) {
         if (text == null || text.isEmpty()) return "";
-        if (text.contains("|")) {
-            String afterPipe = text.substring(text.indexOf('|') + 1).trim();
-            if (afterPipe.contains("|")) {
-                afterPipe = afterPipe.substring(0, afterPipe.indexOf('|')).trim();
+        // Strip MTR || hidden subtitle/variant marker first
+        int doublePipe = text.indexOf("||");
+        String base = (doublePipe >= 0 ? text.substring(0, doublePipe) : text).trim();
+        if (base.isEmpty()) return "";
+
+        String chosen = base;
+        if (base.contains("|")) {
+            String[] parts = base.split("\\|");
+            String pureAsciiCandidate = null;
+            String anyAsciiCandidate = null;
+            for (String rawPart : parts) {
+                String part = rawPart.trim();
+                if (part.isEmpty()) continue;
+                boolean hasAsciiAlnum = false;
+                boolean hasNonAsciiLetter = false;
+                for (int i = 0; i < part.length(); i++) {
+                    char c = part.charAt(i);
+                    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                        hasAsciiAlnum = true;
+                    } else if (c > 127 && Character.isLetter(c)) {
+                        hasNonAsciiLetter = true;
+                    }
+                }
+                if (hasAsciiAlnum) {
+                    anyAsciiCandidate = part;
+                    if (!hasNonAsciiLetter && pureAsciiCandidate == null) {
+                        pureAsciiCandidate = part;
+                    }
+                }
             }
-            if (!afterPipe.isEmpty()) text = afterPipe;
+            chosen = pureAsciiCandidate != null ? pureAsciiCandidate : (anyAsciiCandidate != null ? anyAsciiCandidate : "");
         }
+
         StringBuilder sb = new StringBuilder();
-        for (char c : text.toCharArray()) {
+        for (int i = 0; i < chosen.length(); i++) {
+            char c = chosen.charAt(i);
             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
                 sb.append(Character.toLowerCase(c));
             }

@@ -67,6 +67,18 @@ public class AnnounceSendToClient {
                                           int startX, int startY, int startZ, int endX, int endY, int endZ,
                                           String triggerMode, boolean excludePlayersAbove, int repeatIntervalSeconds,
                                           boolean needsLegacyMigration) {
+        writeConfigPayload(buf, pos, seconds, selectedPlatforms, announcementEntries, repeatEntries,
+            volume, range, attenuationType, boundingBoxEnabled,
+            startX, startY, startZ, endX, endY, endZ,
+            triggerMode, excludePlayersAbove, repeatIntervalSeconds, needsLegacyMigration, List.of());
+    }
+
+    public static void writeConfigPayload(PacketByteBuf buf, BlockPos pos, int seconds, List<Long> selectedPlatforms,
+                                          List<AnnouncementEntry> announcementEntries, List<AnnouncementEntry> repeatEntries,
+                                          float volume, int range, String attenuationType, boolean boundingBoxEnabled,
+                                          int startX, int startY, int startZ, int endX, int endY, int endZ,
+                                          String triggerMode, boolean excludePlayersAbove, int repeatIntervalSeconds,
+                                          boolean needsLegacyMigration, List<Long> selectedRouteIds) {
         buf.writeBlockPos(pos);
         buf.writeInt(seconds);
         buf.writeLongArray(selectedPlatforms.stream().mapToLong(Long::longValue).toArray());
@@ -99,6 +111,22 @@ public class AnnounceSendToClient {
         buf.writeBoolean(excludePlayersAbove);
         buf.writeInt(repeatIntervalSeconds);
         buf.writeBoolean(needsLegacyMigration);
+        List<Long> safeRoutes = selectedRouteIds != null ? selectedRouteIds : List.of();
+        buf.writeLongArray(safeRoutes.stream().mapToLong(Long::longValue).toArray());
+    }
+
+    public static void sendToClient(ServerPlayerEntity player, BlockPos pos, int seconds, List<Long> selectedPlatforms,
+                                    List<AnnouncementEntry> announcementEntries, List<AnnouncementEntry> repeatEntries,
+                                    float volume, int range, String attenuationType, boolean boundingBoxEnabled,
+                                    int startX, int startY, int startZ, int endX, int endY, int endZ,
+                                    String triggerMode, boolean excludePlayersAbove, int repeatIntervalSeconds,
+                                    boolean needsLegacyMigration, List<Long> selectedRouteIds) {
+        PacketByteBuf buf = PacketByteBufs.create();
+        writeConfigPayload(buf, pos, seconds, selectedPlatforms, announcementEntries, repeatEntries,
+            volume, range, attenuationType, boundingBoxEnabled,
+            startX, startY, startZ, endX, endY, endZ,
+            triggerMode, excludePlayersAbove, repeatIntervalSeconds, needsLegacyMigration, selectedRouteIds);
+        ServerPlayNetworking.send(player, ID, buf);
     }
 
     public static void sendToClient(ServerPlayerEntity player, BlockPos pos, int seconds, List<Long> selectedPlatforms,
@@ -107,12 +135,10 @@ public class AnnounceSendToClient {
                                     int startX, int startY, int startZ, int endX, int endY, int endZ,
                                     String triggerMode, boolean excludePlayersAbove, int repeatIntervalSeconds,
                                     boolean needsLegacyMigration) {
-        PacketByteBuf buf = PacketByteBufs.create();
-        writeConfigPayload(buf, pos, seconds, selectedPlatforms, announcementEntries, repeatEntries,
+        sendToClient(player, pos, seconds, selectedPlatforms, announcementEntries, repeatEntries,
             volume, range, attenuationType, boundingBoxEnabled,
             startX, startY, startZ, endX, endY, endZ,
-            triggerMode, excludePlayersAbove, repeatIntervalSeconds, needsLegacyMigration);
-        ServerPlayNetworking.send(player, ID, buf);
+            triggerMode, excludePlayersAbove, repeatIntervalSeconds, needsLegacyMigration, List.of());
     }
 
     public static void sendToClient(ServerPlayerEntity player, BlockPos pos, int seconds, List<Long> selectedPlatforms,
@@ -251,6 +277,8 @@ public class AnnounceSendToClient {
             boolean excludePlayersAbove = false;
             int repeatIntervalSeconds = 60;
 
+            boolean hasRouteIds = false;
+            List<Long> selectedRoutes = new ArrayList<>();
             try {
                 if (buf.readableBytes() >= 4) {
                     int entryCount = buf.readInt();
@@ -291,6 +319,13 @@ public class AnnounceSendToClient {
                 if (buf.readableBytes() >= 1) triggerMode = readString(buf);
                 if (buf.readableBytes() >= 1) excludePlayersAbove = buf.readBoolean();
                 if (buf.readableBytes() >= 4) repeatIntervalSeconds = buf.readInt();
+                if (buf.readableBytes() >= 1) {
+                    long[] routeIds = buf.readLongArray();
+                    for (long rid : routeIds) {
+                        selectedRoutes.add(rid);
+                    }
+                    hasRouteIds = true;
+                }
             } catch (Exception e) {
                 LOGGER.warn("[EasyAnnouncement] Malformed config packet from {}: {}", player.getName().getString(), e.getMessage());
             }
@@ -304,16 +339,18 @@ public class AnnounceSendToClient {
             final String triggerFinal = triggerMode;
             final boolean excludeFinal = excludePlayersAbove;
             final int repeatInt = Math.max(1, repeatIntervalSeconds);
+            final boolean hasRoutesFinal = hasRouteIds;
 
             server.execute(() -> {
                 if (!isWithinEditRange(player, pos) || !player.getWorld().isChunkLoaded(pos)) return;
                 BlockEntity be = player.getWorld().getBlockEntity(pos);
                 if (be instanceof AnnounceTile tile) {
+                    List<Long> routesToApply = hasRoutesFinal ? selectedRoutes : tile.getSelectedRouteIds();
                     tile.updateConfig(
                         secondsFinal, selectedPlatforms, announcementEntries, repeatEntries,
                         volumeFinal, rangeFinal, attenuationFinal, bbFinal,
                         xyz[0], xyz[1], xyz[2], xyz[3], xyz[4], xyz[5],
-                        triggerFinal, excludeFinal, repeatInt
+                        triggerFinal, excludeFinal, repeatInt, routesToApply
                     );
                 }
             });
@@ -328,11 +365,27 @@ public class AnnounceSendToClient {
             for (long pid : platformIds) {
                 selectedPlatforms.add(pid);
             }
+            boolean hasRouteIds = false;
+            final List<Long> selectedRoutes = new ArrayList<>();
+            if (buf.readableBytes() >= 1) {
+                try {
+                    long[] routeIds = buf.readLongArray();
+                    for (long rid : routeIds) {
+                        selectedRoutes.add(rid);
+                    }
+                    hasRouteIds = true;
+                } catch (Exception ignored) {}
+            }
+            final boolean hasRoutesFinal = hasRouteIds;
             server.execute(() -> {
                 if (!isWithinEditRange(player, pos) || !player.getWorld().isChunkLoaded(pos)) return;
                 BlockEntity be = player.getWorld().getBlockEntity(pos);
                 if (be instanceof AnnounceTile tile) {
-                    tile.updateSelectedPlatforms(selectedPlatforms);
+                    if (hasRoutesFinal) {
+                        tile.updateSelectedPlatformsAndRoutes(selectedPlatforms, selectedRoutes);
+                    } else {
+                        tile.updateSelectedPlatforms(selectedPlatforms);
+                    }
                 }
             });
         });

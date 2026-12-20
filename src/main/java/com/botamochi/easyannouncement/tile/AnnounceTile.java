@@ -46,7 +46,8 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
 
     public static final long TRIGGER_CATCHUP_WINDOW_MS = 4000L;
     public static final long TRAIN_DEDUP_EXPIRY_MS = 120_000L;
-    public static final long COPY_CROSS_STATION_THRESHOLD_SQ = 64L * 64L;
+    public static final long COPY_CROSS_STATION_THRESHOLD_SQ = 32L * 32L;
+    public static final int COPY_MAX_VERTICAL_DELTA = 6;
     private static final long MIN_TRIGGER_INTERVAL_MS = 1000L;
     private static final long REPEAT_POST_TRIGGER_DELAY_MS = 5000L;
     private static final long AUTO_DETECT_INTERVAL_MS = 3000L;
@@ -56,6 +57,7 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
 
     private int seconds = 0;
     private List<Long> selectedPlatformIds = new ArrayList<>();
+    private List<Long> selectedRouteIds = new ArrayList<>();
     private List<AnnouncementEntry> announcementEntries = new ArrayList<>();
     private List<AnnouncementEntry> repeatEntries = new ArrayList<>();
 
@@ -182,6 +184,97 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
 
     public static String buildTrainKey(long platformId, long routeId, long departureIndex) {
         return platformId + ":" + routeId + ":" + departureIndex;
+    }
+
+    public static final class ArrivalCandidate {
+        public final long routeId;
+        public final boolean terminating;
+        public final long departureMs;
+
+        public ArrivalCandidate(long routeId, boolean terminating, long departureMs) {
+            this.routeId = routeId;
+            this.terminating = terminating;
+            this.departureMs = departureMs;
+        }
+    }
+
+    /**
+     * Pure route & terminating filter (unit-testable without MTR Simulator runtime).
+     */
+    public static List<ArrivalCandidate> filterArrivalCandidates(List<ArrivalCandidate> arrivals,
+                                                                 List<Long> selectedRouteIds,
+                                                                 long nowMs, boolean forRepeat) {
+        if (arrivals == null || arrivals.isEmpty()) return List.of();
+        List<ArrivalCandidate> routeFiltered = new ArrayList<>();
+        boolean filterRoutes = selectedRouteIds != null && !selectedRouteIds.isEmpty();
+        for (ArrivalCandidate c : arrivals) {
+            if (!filterRoutes || selectedRouteIds.contains(c.routeId)) {
+                routeFiltered.add(c);
+            }
+        }
+        if (routeFiltered.isEmpty()) return List.of();
+        if (forRepeat) {
+            List<ArrivalCandidate> result = new ArrayList<>();
+            for (ArrivalCandidate c : routeFiltered) {
+                if (!c.terminating && c.departureMs >= nowMs) {
+                    result.add(c);
+                }
+            }
+            return result;
+        }
+        boolean hasNonTerminating = false;
+        for (ArrivalCandidate c : routeFiltered) {
+            if (!c.terminating) {
+                hasNonTerminating = true;
+                break;
+            }
+        }
+        if (!hasNonTerminating) return routeFiltered;
+        List<ArrivalCandidate> nonTerminating = new ArrayList<>();
+        for (ArrivalCandidate c : routeFiltered) {
+            if (!c.terminating) {
+                nonTerminating.add(c);
+            }
+        }
+        return nonTerminating;
+    }
+
+    private static List<ArrivalResponse> filterCandidateArrivals(List<ArrivalResponse> arrivals,
+                                                                 List<Long> selectedRouteIds,
+                                                                 long millisOffset, long nowMs, boolean forRepeat) {
+        if (arrivals == null || arrivals.isEmpty()) return List.of();
+        List<ArrivalResponse> routeFiltered = new ArrayList<>();
+        boolean filterRoutes = selectedRouteIds != null && !selectedRouteIds.isEmpty();
+        for (ArrivalResponse r : arrivals) {
+            if (!filterRoutes || selectedRouteIds.contains(r.getRouteId())) {
+                routeFiltered.add(r);
+            }
+        }
+        if (routeFiltered.isEmpty()) return List.of();
+        if (forRepeat) {
+            List<ArrivalResponse> result = new ArrayList<>();
+            for (ArrivalResponse r : routeFiltered) {
+                if (!r.getIsTerminating() && (r.getDeparture() - millisOffset) >= nowMs) {
+                    result.add(r);
+                }
+            }
+            return result;
+        }
+        boolean hasNonTerminating = false;
+        for (ArrivalResponse r : routeFiltered) {
+            if (!r.getIsTerminating()) {
+                hasNonTerminating = true;
+                break;
+            }
+        }
+        if (!hasNonTerminating) return routeFiltered;
+        List<ArrivalResponse> nonTerminating = new ArrayList<>();
+        for (ArrivalResponse r : routeFiltered) {
+            if (!r.getIsTerminating()) {
+                nonTerminating.add(r);
+            }
+        }
+        return nonTerminating;
     }
 
     /**
@@ -337,8 +430,9 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         boolean triggeredThisTick = false;
 
         // 1. Handle train trigger announcements (highest priority)
-        if (hasTriggerEntries && arrivals != null && !arrivals.isEmpty()) {
-            for (ArrivalResponse resp : arrivals) {
+        List<ArrivalResponse> triggerArrivals = filterCandidateArrivals(arrivals, selectedRouteIds, millisOffset, currentTime, false);
+        if (hasTriggerEntries && !triggerArrivals.isEmpty()) {
+            for (ArrivalResponse resp : triggerArrivals) {
                 long arrivalMs = resp.getArrival() - millisOffset;
                 long departureMs = resp.getDeparture() - millisOffset;
                 long timeUntilArrivalMs = arrivalMs - currentTime;
@@ -372,12 +466,13 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
                     String routeName = resp.getRouteName() != null ? resp.getRouteName() : "";
                     String routeNumber = resp.getRouteNumber() != null ? resp.getRouteNumber() : "";
                     String platformName = resp.getPlatformName() != null ? resp.getPlatformName() : "";
+                    int stationIdxHint = resp.getIsTerminating() ? -2 : -1;
 
                     for (ServerPlayerEntity player : eligiblePlayers) {
                         AnnounceSendToClient.sendAnnounceStartPacket(
                             player, selectedPlatformIds, pos, announcementEntries,
                             dest, routeNumber, hhmm[0], hhmm[1],
-                            resp.getPlatformId(), resp.getRouteId(), -1,
+                            resp.getPlatformId(), resp.getRouteId(), stationIdxHint,
                             false, platformName, routeName, routeNumber, playbackId
                         );
                     }
@@ -388,7 +483,8 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
 
         // 2. Handle repeat announcements (only when no trigger is active)
         if (!triggeredThisTick) {
-            ArrivalResponse soonest = (arrivals != null && !arrivals.isEmpty()) ? arrivals.get(0) : null;
+            List<ArrivalResponse> repeatArrivals = filterCandidateArrivals(arrivals, selectedRouteIds, millisOffset, currentTime, true);
+            ArrivalResponse soonest = !repeatArrivals.isEmpty() ? repeatArrivals.get(0) : null;
             handleRepeatTick(serverWorld, pos, eligiblePlayers, soonest, millisOffset, currentTime);
         }
     }
@@ -502,6 +598,7 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
     public void writeNbt(NbtCompound nbt) {
         super.writeNbt(nbt);
         nbt.putLongArray("PlatformId", selectedPlatformIds.stream().mapToLong(Long::longValue).toArray());
+        nbt.putLongArray("SelectedRouteIds", selectedRouteIds.stream().mapToLong(Long::longValue).toArray());
         nbt.putInt("TimeBeforeAnnounce", seconds);
 
         NbtList entriesList = new NbtList();
@@ -552,6 +649,10 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         for (long id : nbt.getLongArray("PlatformId")) {
             selectedPlatformIds.add(id);
         }
+        selectedRouteIds.clear();
+        for (long id : nbt.getLongArray("SelectedRouteIds")) {
+            selectedRouteIds.add(id);
+        }
         seconds = nbt.getInt("TimeBeforeAnnounce");
 
         boolean legacyNeedsMigration = false;
@@ -581,9 +682,12 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
             announcementEntries.add(new AnnouncementEntry("station_bell", 0));
         }
 
-        soundVolume = nbt.contains("SoundVolume") ? nbt.getFloat("SoundVolume") : 2.0F;
-        soundRange = nbt.contains("SoundRange") ? nbt.getInt("SoundRange") : 64;
-        attenuationType = nbt.contains("AttenuationType") ? nbt.getString("AttenuationType") : "LINEAR";
+        float loadedVol = nbt.contains("SoundVolume") ? nbt.getFloat("SoundVolume") : 2.0F;
+        soundVolume = (!Float.isFinite(loadedVol) || loadedVol <= 0.0F) ? 2.0F : Math.max(0.1F, Math.min(3.0F, loadedVol));
+        int loadedRange = nbt.contains("SoundRange") ? nbt.getInt("SoundRange") : 64;
+        soundRange = loadedRange <= 0 ? 64 : Math.max(16, Math.min(128, loadedRange));
+        String loadedAtten = nbt.contains("AttenuationType") ? nbt.getString("AttenuationType") : "LINEAR";
+        attenuationType = ("LINEAR".equals(loadedAtten) || "NONE".equals(loadedAtten)) ? loadedAtten : "LINEAR";
         boundingBoxEnabled = nbt.contains("BoundingBoxEnabled") && nbt.getBoolean("BoundingBoxEnabled");
         startX = nbt.contains("StartX") ? nbt.getInt("StartX") : -100;
         startY = nbt.contains("StartY") ? nbt.getInt("StartY") : -64;
@@ -591,7 +695,8 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         endX = nbt.contains("EndX") ? nbt.getInt("EndX") : 100;
         endY = nbt.contains("EndY") ? nbt.getInt("EndY") : 320;
         endZ = nbt.contains("EndZ") ? nbt.getInt("EndZ") : 100;
-        triggerMode = nbt.contains("TriggerMode") ? nbt.getString("TriggerMode") : "EXACT";
+        String loadedTrigger = nbt.contains("TriggerMode") ? nbt.getString("TriggerMode") : "EXACT";
+        triggerMode = (loadedTrigger == null || loadedTrigger.trim().isEmpty()) ? "EXACT" : loadedTrigger;
 
         repeatEntries.clear();
         if (nbt.contains("RepeatEntries")) {
@@ -605,7 +710,8 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         }
 
         excludePlayersAbove = nbt.contains("ExcludePlayersAbove") && nbt.getBoolean("ExcludePlayersAbove");
-        repeatIntervalSeconds = nbt.contains("RepeatIntervalSeconds") ? nbt.getInt("RepeatIntervalSeconds") : 60;
+        int loadedRepeatInt = nbt.contains("RepeatIntervalSeconds") ? nbt.getInt("RepeatIntervalSeconds") : 60;
+        repeatIntervalSeconds = loadedRepeatInt < 1 ? 60 : loadedRepeatInt;
         needsLegacyMigration = legacyNeedsMigration || (nbt.contains("NeedsLegacyMigration") && nbt.getBoolean("NeedsLegacyMigration"));
 
         // Detect copied / moved block (Ctrl+Middle-Click NBT pick-block, /clone, WorldEdit, Structure Block)
@@ -626,9 +732,10 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
                     endZ += dz;
                 }
                 long horizDistSq = (long) dx * dx + (long) dz * dz;
-                if (horizDistSq > COPY_CROSS_STATION_THRESHOLD_SQ) {
-                    // Copied to a different station -> clear old station platforms so auto-detect binds to the new station
+                if (Math.abs(dy) > COPY_MAX_VERTICAL_DELTA || horizDistSq > COPY_CROSS_STATION_THRESHOLD_SQ) {
+                    // Copied to another level/platform/station -> clear old bindings so auto-detect binds to the new location
                     selectedPlatformIds.clear();
+                    selectedRouteIds.clear();
                 }
             }
         }
@@ -648,7 +755,7 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
             player, pos, seconds, selectedPlatformIds, announcementEntries,
             repeatEntries, soundVolume, soundRange, attenuationType, boundingBoxEnabled,
             startX, startY, startZ, endX, endY, endZ, triggerMode, excludePlayersAbove,
-            repeatIntervalSeconds, needsLegacyMigration
+            repeatIntervalSeconds, needsLegacyMigration, selectedRouteIds
         );
     }
 
@@ -688,6 +795,15 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
     public void setSelectedPlatformIds(List<Long> selectedPlatformIds) {
         if (!this.selectedPlatformIds.equals(selectedPlatformIds)) {
             this.selectedPlatformIds = new ArrayList<>(selectedPlatformIds);
+            triggeredTrains.clear();
+            markDirty();
+        }
+    }
+    public List<Long> getSelectedRouteIds() { return new ArrayList<>(selectedRouteIds); }
+    public void setSelectedRouteIds(List<Long> selectedRouteIds) {
+        List<Long> safe = selectedRouteIds != null ? selectedRouteIds : List.of();
+        if (!this.selectedRouteIds.equals(safe)) {
+            this.selectedRouteIds = new ArrayList<>(safe);
             triggeredTrains.clear();
             markDirty();
         }
@@ -773,8 +889,23 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
                                     int endX, int endY, int endZ,
                                     String triggerMode, boolean excludePlayersAbove,
                                     int repeatIntervalSeconds, boolean needsLegacyMigration) {
+        receiveConfigUpdate(seconds, selectedPlatforms, entries, repeatEntries, volume, range, attenuationType,
+            boundingBoxEnabled, startX, startY, startZ, endX, endY, endZ, triggerMode, excludePlayersAbove,
+            repeatIntervalSeconds, needsLegacyMigration, this.selectedRouteIds);
+    }
+
+    public void receiveConfigUpdate(int seconds, List<Long> selectedPlatforms, List<AnnouncementEntry> entries,
+                                    List<AnnouncementEntry> repeatEntries,
+                                    float volume, int range, String attenuationType,
+                                    boolean boundingBoxEnabled,
+                                    int startX, int startY, int startZ,
+                                    int endX, int endY, int endZ,
+                                    String triggerMode, boolean excludePlayersAbove,
+                                    int repeatIntervalSeconds, boolean needsLegacyMigration,
+                                    List<Long> selectedRoutes) {
         this.seconds = seconds;
         this.selectedPlatformIds = new ArrayList<>(selectedPlatforms);
+        this.selectedRouteIds = selectedRoutes != null ? new ArrayList<>(selectedRoutes) : new ArrayList<>();
         this.announcementEntries = new ArrayList<>(entries);
         this.repeatEntries = new ArrayList<>(repeatEntries);
         this.soundVolume = Math.max(0.1F, Math.min(3.0F, volume));
@@ -793,7 +924,7 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         this.needsLegacyMigration = needsLegacyMigration;
     }
 
-    // Server-side: update full config from client GUI save packet (NOW INCLUDES seconds!)
+    // Server-side: update full config from client GUI save packet (NOW INCLUDES seconds & selectedRoutes!)
     public void updateConfig(int seconds, List<Long> selectedPlatforms, List<AnnouncementEntry> entries,
                              List<AnnouncementEntry> repeatEntries,
                              float volume, int range, String attenuationType,
@@ -802,8 +933,22 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
                              int endX, int endY, int endZ,
                              String triggerMode, boolean excludePlayersAbove,
                              int repeatIntervalSeconds) {
+        updateConfig(seconds, selectedPlatforms, entries, repeatEntries, volume, range, attenuationType,
+            boundingBoxEnabled, startX, startY, startZ, endX, endY, endZ, triggerMode, excludePlayersAbove,
+            repeatIntervalSeconds, this.selectedRouteIds);
+    }
+
+    public void updateConfig(int seconds, List<Long> selectedPlatforms, List<AnnouncementEntry> entries,
+                             List<AnnouncementEntry> repeatEntries,
+                             float volume, int range, String attenuationType,
+                             boolean boundingBoxEnabled,
+                             int startX, int startY, int startZ,
+                             int endX, int endY, int endZ,
+                             String triggerMode, boolean excludePlayersAbove,
+                             int repeatIntervalSeconds, List<Long> selectedRoutes) {
         this.seconds = seconds;
         this.selectedPlatformIds = new ArrayList<>(selectedPlatforms);
+        this.selectedRouteIds = selectedRoutes != null ? new ArrayList<>(selectedRoutes) : new ArrayList<>();
         this.announcementEntries = new ArrayList<>(entries);
         this.repeatEntries = new ArrayList<>(repeatEntries);
         this.soundVolume = Math.max(0.1F, Math.min(3.0F, volume));
@@ -825,7 +970,12 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
 
     // Server-side: update selected platforms
     public void updateSelectedPlatforms(List<Long> platforms) {
+        updateSelectedPlatformsAndRoutes(platforms, platforms.isEmpty() ? List.of() : this.selectedRouteIds);
+    }
+
+    public void updateSelectedPlatformsAndRoutes(List<Long> platforms, List<Long> routes) {
         this.selectedPlatformIds = new ArrayList<>(platforms);
+        this.selectedRouteIds = routes != null ? new ArrayList<>(routes) : new ArrayList<>();
         this.autoDetectCooldownMs = AUTO_DETECT_INTERVAL_MS;
         this.triggeredTrains.clear();
         if (needsLegacyMigration) {
