@@ -53,6 +53,12 @@
   "gui.easyannouncement.repeat_json_selection": "循环广播设置",
   "gui.easyannouncement.repeat_interval_input": "循环间隔（秒）",
   "gui.easyannouncement.exclude_players_above": "排除方块以上的玩家",
+  "gui.easyannouncement.no_nearby_platforms": "附近没有站台！",
+  "gui.easyannouncement.place_near_platforms": "请将广播方块放置在 MTR 站台附近",
+  "gui.easyannouncement.nearby_platforms_count": "附近站台 (%d)",
+  "gui.easyannouncement.routes_for_platforms_count": "所选站台线路 (%d)",
+  "gui.easyannouncement.routes_at_station_count": "本站线路 (%d)",
+  "gui.easyannouncement.no_search_results": "未找到匹配的音效或 JSON",
 
   "announcement.easyannouncement.mtr_time_greeting": "现在时间为%s，欢迎来到%s站",
   "announcement.easyannouncement.mtr_zone_info": "，第%d区",

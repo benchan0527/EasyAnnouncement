@@ -3,6 +3,7 @@ package com.botamochi.easyannouncement;
 import com.botamochi.easyannouncement.client.AnnounceReceiveFromServer;
 import com.botamochi.easyannouncement.client.MainScreen;
 import com.botamochi.easyannouncement.client.PlatformSelectionScreen;
+import com.botamochi.easyannouncement.client.RouteSelectionScreen;
 import com.botamochi.easyannouncement.data.AnnouncementEntry;
 import com.botamochi.easyannouncement.network.AnnounceSendToClient;
 import com.botamochi.easyannouncement.tile.AnnounceTile;
@@ -563,6 +564,41 @@ class EasyAnnouncementLogicTest {
         }
         assertNotNull(referenceKeys);
         assertTrue(referenceKeys.contains("gui.easyannouncement.done"));
+        assertTrue(referenceKeys.contains("gui.easyannouncement.no_nearby_platforms"));
+        assertTrue(referenceKeys.contains("gui.easyannouncement.place_near_platforms"));
+        assertTrue(referenceKeys.contains("gui.easyannouncement.nearby_platforms_count"));
+        assertTrue(referenceKeys.contains("gui.easyannouncement.routes_for_platforms_count"));
+        assertTrue(referenceKeys.contains("gui.easyannouncement.routes_at_station_count"));
+        assertTrue(referenceKeys.contains("gui.easyannouncement.no_search_results"));
+    }
+
+    @Test
+    void testUiInputDisplayAndRouteColorHelpers() {
+        // MainScreen integer input guard (prevents premature autoSave on "" or "-")
+        assertFalse(MainScreen.isCompleteInteger(null));
+        assertFalse(MainScreen.isCompleteInteger(""));
+        assertFalse(MainScreen.isCompleteInteger("   "));
+        assertFalse(MainScreen.isCompleteInteger("-"));
+        assertFalse(MainScreen.isCompleteInteger("+"));
+        assertFalse(MainScreen.isCompleteInteger("12a"));
+        assertTrue(MainScreen.isCompleteInteger("0"));
+        assertTrue(MainScreen.isCompleteInteger("-5"));
+        assertTrue(MainScreen.isCompleteInteger("40"));
+
+        // MTR 4 display text cleanup (strips || hidden subtitle, formats | neatly)
+        assertEquals("東中線 | East Central Line", PlatformSelectionScreen.cleanDisplayText("東中線|East Central Line||快速"));
+        assertEquals("Hillford", PlatformSelectionScreen.cleanDisplayText("Hillford||Platform 1"));
+        assertEquals("", PlatformSelectionScreen.cleanDisplayText(""));
+
+        // RouteSelectionScreen dark-color readability boost
+        assertEquals(0xFFFFFF, RouteSelectionScreen.ensureReadableRouteColor(0x000000));
+        int liftedDarkBlue = RouteSelectionScreen.ensureReadableRouteColor(0x050520);
+        int r = (liftedDarkBlue >> 16) & 0xFF;
+        int g = (liftedDarkBlue >> 8) & 0xFF;
+        int b = liftedDarkBlue & 0xFF;
+        double lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        assertTrue(lum >= 85.0, "Dark route color should be lifted for button legibility, got lum=" + lum);
+        assertEquals(0xFF5500, RouteSelectionScreen.ensureReadableRouteColor(0xFF5500));
     }
 
     @Test

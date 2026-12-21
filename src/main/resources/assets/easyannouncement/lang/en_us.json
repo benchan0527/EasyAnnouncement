@@ -53,6 +53,12 @@
   "gui.easyannouncement.repeat_json_selection": "Repeat Announcement Setup",
   "gui.easyannouncement.repeat_interval_input": "Repeat Interval (seconds)",
   "gui.easyannouncement.exclude_players_above": "Exclude Players Above Block",
+  "gui.easyannouncement.no_nearby_platforms": "No nearby platforms!",
+  "gui.easyannouncement.place_near_platforms": "Place the announcement block near MTR platforms",
+  "gui.easyannouncement.nearby_platforms_count": "Nearby Platforms (%d)",
+  "gui.easyannouncement.routes_for_platforms_count": "Routes for Selected Platform(s) (%d)",
+  "gui.easyannouncement.routes_at_station_count": "Routes at Station (%d)",
+  "gui.easyannouncement.no_search_results": "No matching sounds or JSON files",
   
   "announcement.easyannouncement.mtr_time_greeting": "Current time is %s, welcome to %s Station",
   "announcement.easyannouncement.mtr_zone_info": ", Zone %d",

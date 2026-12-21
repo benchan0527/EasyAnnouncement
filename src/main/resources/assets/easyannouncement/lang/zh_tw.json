@@ -53,6 +53,12 @@
 	"gui.easyannouncement.repeat_json_selection": "循環廣播設定",
 	"gui.easyannouncement.repeat_interval_input": "循環間隔（秒）",
 	"gui.easyannouncement.exclude_players_above": "排除方塊以上的玩家",
+	"gui.easyannouncement.no_nearby_platforms": "附近沒有月台！",
+	"gui.easyannouncement.place_near_platforms": "請將廣播方塊放置於 MTR 月台附近",
+	"gui.easyannouncement.nearby_platforms_count": "附近月台 (%d)",
+	"gui.easyannouncement.routes_for_platforms_count": "所選月台路線 (%d)",
+	"gui.easyannouncement.routes_at_station_count": "本站路線 (%d)",
+	"gui.easyannouncement.no_search_results": "找不到符合的音效或 JSON",
 
 	"announcement.easyannouncement.mtr_time_greeting": "現在時間%s，歡迎來到%s站",
 	"announcement.easyannouncement.mtr_zone_info": "，第%d區",

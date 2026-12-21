@@ -11,6 +11,7 @@ import net.minecraft.network.PacketByteBuf;
 import net.minecraft.text.Style;
 import net.minecraft.text.Text;
 import net.minecraft.util.math.BlockPos;
+import org.lwjgl.glfw.GLFW;
 import org.mtr.core.data.Platform;
 import org.mtr.core.data.SimplifiedRoute;
 import org.mtr.core.data.SimplifiedRoutePlatform;
@@ -29,9 +30,12 @@ import java.util.Set;
 
 public class RouteSelectionScreen extends Screen {
     private static final Logger LOGGER = LoggerFactory.getLogger("EasyAnnouncement");
+    private static final int BUTTON_HEIGHT = 20;
+    private static final int ROW_STEP = 24;
+    private static final int LIST_START_Y = 42;
+
     private final Screen parent;
     private final BlockPos blockPos;
-    // Use Long (64-bit) instead of Integer so MTR route IDs are NEVER truncated!
     private final Set<Long> selectedRouteIds = new HashSet<>();
     private final List<Long> preselectedPlatformIds;
     private final List<Long> preselectedRouteIds;
@@ -39,11 +43,7 @@ public class RouteSelectionScreen extends Screen {
 
     private int scrollOffset = 0;
     private int maxScroll = 0;
-    private static final int BUTTON_HEIGHT = 20;
-    private static final int BUTTON_SPACING = 5;
-    private static final int VISIBLE_BUTTONS = 6;
-    private static final int BUTTON_WIDTH = 220;
-
+    private boolean draggingScrollbar = false;
     private boolean showNoNearbyMessage = false;
     private final List<MTRRouteEntry> mtrRoutes = new ArrayList<>();
 
@@ -82,6 +82,54 @@ public class RouteSelectionScreen extends Screen {
         this.preselectedPlatformIds = preselectedPlatformIds != null ? new ArrayList<>(preselectedPlatformIds) : new ArrayList<>();
         this.preselectedRouteIds = preselectedRouteIds != null ? new ArrayList<>(preselectedRouteIds) : new ArrayList<>();
         this.selectAllMode = forceSelectAll;
+    }
+
+    /**
+     * Lift very dark MTR route colors so button text stays legible on dark Minecraft buttons while preserving hue.
+     */
+    public static int ensureReadableRouteColor(int rgb) {
+        int color = rgb & 0xFFFFFF;
+        if (color == 0) {
+            return 0xFFFFFF;
+        }
+        int r = (color >> 16) & 0xFF;
+        int g = (color >> 8) & 0xFF;
+        int b = color & 0xFF;
+        double luminance = 0.299 * r + 0.587 * g + 0.114 * b;
+        if (luminance >= 85.0) {
+            return color;
+        }
+        double blend = Math.min(0.75, (120.0 - luminance) / 255.0 + 0.25);
+        int nr = Math.min(255, (int) Math.round(r + (255 - r) * blend));
+        int ng = Math.min(255, (int) Math.round(g + (255 - g) * blend));
+        int nb = Math.min(255, (int) Math.round(b + (255 - b) * blend));
+        return (nr << 16) | (ng << 8) | nb;
+    }
+
+    private int getButtonWidth() {
+        return Math.min(280, Math.max(160, this.width - 50));
+    }
+
+    private int getBottomY() {
+        return this.height - 28;
+    }
+
+    private int getVisibleButtonCount() {
+        int available = Math.max(ROW_STEP, getBottomY() - LIST_START_Y - 6);
+        return Math.max(1, Math.min(7, available / ROW_STEP));
+    }
+
+    private String truncateWithSuffix(String base, String suffix, int maxWidth) {
+        int suffixW = textRenderer.getWidth(suffix);
+        int avail = Math.max(20, maxWidth - suffixW);
+        if (textRenderer.getWidth(base) <= avail) {
+            return base + suffix;
+        }
+        String t = base;
+        while (t.length() > 1 && textRenderer.getWidth(t + "...") > avail) {
+            t = t.substring(0, t.length() - 1);
+        }
+        return t + "..." + suffix;
     }
 
     @Override
@@ -135,7 +183,7 @@ public class RouteSelectionScreen extends Screen {
                 for (long pid : preselectedPlatformIds) {
                     if (localStation != null && !data.platforms.isEmpty()) {
                         Platform p = data.platformIdMap.get(pid);
-                        if (p == null) continue; // Ignore distant station platform not even in client radius
+                        if (p == null) continue;
                         if (p.area != null && p.area.getId() != localStation.getId()
                             && !p.closeTo(Init.blockPosToPosition(basePos), 64)) {
                             continue;
@@ -184,14 +232,14 @@ public class RouteSelectionScreen extends Screen {
                     } else if (!fallbackStationName.isEmpty()) {
                         label = fallbackStationName;
                     } else {
-                        label = "Platform";
+                        label = Text.translatable("gui.easyannouncement.platform").getString();
                     }
                     String rName = route.getName() != null ? route.getName() : ("Route " + routeId);
                     mtrRoutes.add(new MTRRouteEntry(routeId, label, rName, route.getColor(), matchingPlatforms));
                 }
             }
 
-            mtrRoutes.sort(Comparator.comparing(r -> r.routeName));
+            mtrRoutes.sort(Comparator.comparing(r -> PlatformSelectionScreen.cleanDisplayText(r.routeName), String.CASE_INSENSITIVE_ORDER));
             if (mtrRoutes.isEmpty()) {
                 showNoNearbyMessage = true;
             }
@@ -224,29 +272,21 @@ public class RouteSelectionScreen extends Screen {
 
     private void updateButtons() {
         this.clearChildren();
-        int x = this.width / 2 - BUTTON_WIDTH / 2;
-        int yStart = this.height / 4;
-        int yOffset = BUTTON_HEIGHT + BUTTON_SPACING;
-
+        int buttonWidth = getButtonWidth();
+        int x = this.width / 2 - buttonWidth / 2;
+        int visibleCount = getVisibleButtonCount();
         int totalRoutes = mtrRoutes.size();
-        maxScroll = Math.max(0, totalRoutes - VISIBLE_BUTTONS);
+        maxScroll = Math.max(0, totalRoutes - visibleCount);
+        scrollOffset = Math.max(0, Math.min(maxScroll, scrollOffset));
 
-        if (showNoNearbyMessage) {
-            this.addDrawableChild(ButtonWidget.builder(Text.literal("No nearby platforms!"), button -> {})
-                .dimensions(x, yStart - 25, BUTTON_WIDTH, BUTTON_HEIGHT).build());
-        } else {
-            String headerText = (!preselectedPlatformIds.isEmpty()
-                ? "Routes for selected platform(s): "
-                : "Routes at this station: ") + "(" + totalRoutes + ")";
-            this.addDrawableChild(ButtonWidget.builder(Text.literal(headerText), button -> {})
-                .dimensions(x, yStart - 25, BUTTON_WIDTH, BUTTON_HEIGHT).build());
-        }
+        String selectedMark = Text.translatable("gui.easyannouncement.selected").getString();
 
-        for (int i = 0; i < VISIBLE_BUTTONS && i + scrollOffset < totalRoutes; i++) {
+        for (int i = 0; i < visibleCount && i + scrollOffset < totalRoutes; i++) {
             MTRRouteEntry entry = mtrRoutes.get(i + scrollOffset);
             boolean isSelected = selectedRouteIds.contains(entry.routeId);
-            String displayText = entry.routeName + " @ " + entry.stationLabel + (isSelected ? "  [Selected]" : "");
-            Text buttonText = Text.literal(displayText).setStyle(Style.EMPTY.withColor(entry.color));
+            String baseText = PlatformSelectionScreen.cleanDisplayText(entry.routeName) + " @ " + PlatformSelectionScreen.cleanDisplayText(entry.stationLabel);
+            String displayText = truncateWithSuffix(baseText, isSelected ? selectedMark : "", buttonWidth - 12);
+            Text buttonText = Text.literal(displayText).setStyle(Style.EMPTY.withColor(ensureReadableRouteColor(entry.color)));
 
             this.addDrawableChild(ButtonWidget.builder(buttonText, button -> {
                 if (selectedRouteIds.contains(entry.routeId)) {
@@ -255,24 +295,11 @@ public class RouteSelectionScreen extends Screen {
                     selectedRouteIds.add(entry.routeId);
                 }
                 updateButtons();
-            }).dimensions(x, yStart + i * yOffset, BUTTON_WIDTH, BUTTON_HEIGHT).build());
+            }).dimensions(x, LIST_START_Y + i * ROW_STEP, buttonWidth, BUTTON_HEIGHT).build());
         }
 
-        if (scrollOffset > 0) {
-            this.addDrawableChild(ButtonWidget.builder(Text.literal("<"), button -> {
-                scrollOffset = Math.max(0, scrollOffset - 1);
-                updateButtons();
-            }).dimensions(x - 30, yStart, 25, BUTTON_HEIGHT).build());
-        }
-        if (scrollOffset < maxScroll) {
-            this.addDrawableChild(ButtonWidget.builder(Text.literal(">"), button -> {
-                scrollOffset = Math.min(maxScroll, scrollOffset + 1);
-                updateButtons();
-            }).dimensions(x + BUTTON_WIDTH + 5, yStart, 25, BUTTON_HEIGHT).build());
-        }
-
-        int bottomY = yStart + (VISIBLE_BUTTONS + 1) * yOffset;
-        int halfWidth = (BUTTON_WIDTH - 6) / 2;
+        int bottomY = getBottomY();
+        int halfWidth = (buttonWidth - 6) / 2;
         this.addDrawableChild(ButtonWidget.builder(Text.translatable("gui.easyannouncement.save"), button -> saveSelectionAndClose())
             .dimensions(x, bottomY, halfWidth, BUTTON_HEIGHT).build());
         this.addDrawableChild(ButtonWidget.builder(Text.translatable("gui.easyannouncement.cancel"), button -> close())
@@ -280,7 +307,6 @@ public class RouteSelectionScreen extends Screen {
     }
 
     private void saveSelectionAndClose() {
-        // Save BOTH filtered platforms AND exact selectedRouteIds so shared platforms only trigger selected routes!
         Set<Long> filteredPlatforms = new HashSet<>();
         List<Long> finalRouteIds = new ArrayList<>();
         for (MTRRouteEntry entry : mtrRoutes) {
@@ -304,15 +330,15 @@ public class RouteSelectionScreen extends Screen {
         close();
     }
 
-    @Override
-    public void close() {
-        if (client != null) {
-            if (parent != null) {
-                client.setScreen(parent);
-            } else {
-                super.close();
-            }
-        }
+    private int computeOffsetFromMouseY(double mouseY) {
+        if (maxScroll <= 0) return 0;
+        int visibleCount = getVisibleButtonCount();
+        int trackTop = LIST_START_Y;
+        int trackHeight = visibleCount * ROW_STEP - 4;
+        int thumbHeight = Math.max(20, (int) Math.round((double) trackHeight * visibleCount / mtrRoutes.size()));
+        double clampedY = Math.max(trackTop, Math.min(mouseY - thumbHeight / 2.0, trackTop + trackHeight - thumbHeight));
+        double denom = Math.max(1.0, trackHeight - thumbHeight);
+        return Math.max(0, Math.min(maxScroll, (int) Math.round(((clampedY - trackTop) / denom) * maxScroll)));
     }
 
     @Override
@@ -329,6 +355,68 @@ public class RouteSelectionScreen extends Screen {
     }
 
     @Override
+    public boolean mouseClicked(double mouseX, double mouseY, int button) {
+        if (maxScroll > 0 && button == 0) {
+            int buttonWidth = getButtonWidth();
+            int trackX = this.width / 2 - buttonWidth / 2 + buttonWidth + 6;
+            int trackHeight = getVisibleButtonCount() * ROW_STEP - 4;
+            if (mouseX >= trackX - 3 && mouseX <= trackX + 7 && mouseY >= LIST_START_Y && mouseY <= LIST_START_Y + trackHeight) {
+                draggingScrollbar = true;
+                scrollOffset = computeOffsetFromMouseY(mouseY);
+                updateButtons();
+                return true;
+            }
+        }
+        return super.mouseClicked(mouseX, mouseY, button);
+    }
+
+    @Override
+    public boolean mouseDragged(double mouseX, double mouseY, int button, double deltaX, double deltaY) {
+        if (draggingScrollbar && button == 0) {
+            int next = computeOffsetFromMouseY(mouseY);
+            if (next != scrollOffset) {
+                scrollOffset = next;
+                updateButtons();
+            }
+            return true;
+        }
+        return super.mouseDragged(mouseX, mouseY, button, deltaX, deltaY);
+    }
+
+    @Override
+    public boolean mouseReleased(double mouseX, double mouseY, int button) {
+        draggingScrollbar = false;
+        return super.mouseReleased(mouseX, mouseY, button);
+    }
+
+    @Override
+    public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if (maxScroll > 0) {
+            if (keyCode == GLFW.GLFW_KEY_UP && scrollOffset > 0) {
+                scrollOffset--;
+                updateButtons();
+                return true;
+            } else if (keyCode == GLFW.GLFW_KEY_DOWN && scrollOffset < maxScroll) {
+                scrollOffset++;
+                updateButtons();
+                return true;
+            }
+        }
+        return super.keyPressed(keyCode, scanCode, modifiers);
+    }
+
+    @Override
+    public void close() {
+        if (client != null) {
+            if (parent != null) {
+                client.setScreen(parent);
+            } else {
+                super.close();
+            }
+        }
+    }
+
+    @Override
     public boolean shouldPause() {
         return false;
     }
@@ -336,13 +424,36 @@ public class RouteSelectionScreen extends Screen {
     @Override
     public void render(DrawContext context, int mouseX, int mouseY, float delta) {
         this.renderBackground(context);
-        super.render(context, mouseX, mouseY, delta);
-        context.drawCenteredTextWithShadow(textRenderer, this.title, this.width / 2, 20, 0xFFFFFF);
+        context.drawCenteredTextWithShadow(textRenderer, this.title, this.width / 2, 12, 0xFFFFFF);
 
         if (showNoNearbyMessage) {
             context.drawCenteredTextWithShadow(textRenderer,
-                Text.literal("Place the announcement block near MTR platforms"),
-                this.width / 2, this.height / 2 - 30, 0xFFAA00);
+                Text.translatable("gui.easyannouncement.no_nearby_platforms"),
+                this.width / 2, 26, 0xFFFF7777);
+            context.drawCenteredTextWithShadow(textRenderer,
+                Text.translatable("gui.easyannouncement.place_near_platforms"),
+                this.width / 2, LIST_START_Y + 18, 0xFFFFAA00);
+        } else {
+            String headerKey = !preselectedPlatformIds.isEmpty()
+                ? "gui.easyannouncement.routes_for_platforms_count"
+                : "gui.easyannouncement.routes_at_station_count";
+            context.drawCenteredTextWithShadow(textRenderer,
+                Text.translatable(headerKey, mtrRoutes.size()),
+                this.width / 2, 26, 0xFFCCCCCC);
         }
+
+        if (maxScroll > 0) {
+            int buttonWidth = getButtonWidth();
+            int visibleCount = getVisibleButtonCount();
+            int trackX = this.width / 2 - buttonWidth / 2 + buttonWidth + 6;
+            int trackTop = LIST_START_Y;
+            int trackHeight = visibleCount * ROW_STEP - 4;
+            int thumbHeight = Math.max(20, (int) Math.round((double) trackHeight * visibleCount / mtrRoutes.size()));
+            int thumbY = trackTop + (int) Math.round((double) (trackHeight - thumbHeight) * scrollOffset / maxScroll);
+            context.fill(trackX, trackTop, trackX + 4, trackTop + trackHeight, 0xFF444444);
+            context.fill(trackX, thumbY, trackX + 4, thumbY + thumbHeight, draggingScrollbar ? 0xFFCCCCCC : 0xFF888888);
+        }
+
+        super.render(context, mouseX, mouseY, delta);
     }
 }

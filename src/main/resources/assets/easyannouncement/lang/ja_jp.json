@@ -53,6 +53,12 @@
   "gui.easyannouncement.repeat_json_selection": "リピートアナウンス設定",
   "gui.easyannouncement.repeat_interval_input": "リピート間隔（秒）",
   "gui.easyannouncement.exclude_players_above": "ブロック上のプレイヤーを除外",
+  "gui.easyannouncement.no_nearby_platforms": "近くにプラットフォームがありません！",
+  "gui.easyannouncement.place_near_platforms": "MTRプラットフォームの近くにブロックを設置してください",
+  "gui.easyannouncement.nearby_platforms_count": "近くのプラットフォーム (%d)",
+  "gui.easyannouncement.routes_for_platforms_count": "選択したプラットフォームの路線 (%d)",
+  "gui.easyannouncement.routes_at_station_count": "この駅の路線 (%d)",
+  "gui.easyannouncement.no_search_results": "一致するサウンドまたはJSONがありません",
   
   "announcement.easyannouncement.mtr_time_greeting": "現在時刻は%s、%s駅へようこそ",
   "announcement.easyannouncement.mtr_zone_info": "、第%d区",
