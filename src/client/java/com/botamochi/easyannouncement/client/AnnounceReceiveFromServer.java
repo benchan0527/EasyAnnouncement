@@ -38,13 +38,17 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class AnnounceReceiveFromServer {
@@ -92,8 +96,8 @@ public class AnnounceReceiveFromServer {
         final Object lock = new Object();
         final AtomicLong generation = new AtomicLong(0);
         final Deque<QueuedAnnouncement> triggerQueue = new ArrayDeque<>();
-        Thread activeThread = null;
-        SoundInstance activeSound = null;
+        final List<Thread> activeThreads = new ArrayList<>();
+        final Set<SoundInstance> activeSounds = new HashSet<>();
         boolean playing = false;
         boolean playingRepeat = false;
     }
@@ -475,13 +479,22 @@ public class AnnounceReceiveFromServer {
 
     private static void interruptControllerLocked(MinecraftClient client, PlaybackController ctrl) {
         ctrl.generation.incrementAndGet();
-        if (ctrl.activeThread != null && ctrl.activeThread.isAlive()) {
-            ctrl.activeThread.interrupt();
+        for (Thread t : ctrl.activeThreads) {
+            if (t != null && t.isAlive()) {
+                t.interrupt();
+            }
         }
-        if (ctrl.activeSound != null && client != null && client.getSoundManager() != null) {
-            SoundInstance toStop = ctrl.activeSound;
-            client.execute(() -> client.getSoundManager().stop(toStop));
-            ctrl.activeSound = null;
+        ctrl.activeThreads.clear();
+        if (!ctrl.activeSounds.isEmpty()) {
+            List<SoundInstance> toStop = new ArrayList<>(ctrl.activeSounds);
+            ctrl.activeSounds.clear();
+            if (client != null && client.getSoundManager() != null) {
+                client.execute(() -> {
+                    for (SoundInstance s : toStop) {
+                        client.getSoundManager().stop(s);
+                    }
+                });
+            }
         }
         ctrl.playing = false;
         ctrl.playingRepeat = false;
@@ -496,57 +509,135 @@ public class AnnounceReceiveFromServer {
         }
     }
 
+    private static void abortSiblingStreams(MinecraftClient client, PlaybackController ctrl, long myGen) {
+        List<Thread> toInterrupt;
+        List<SoundInstance> toStop;
+        synchronized (ctrl.lock) {
+            if (ctrl.generation.get() != myGen) return;
+            toInterrupt = new ArrayList<>(ctrl.activeThreads);
+            toStop = new ArrayList<>(ctrl.activeSounds);
+            ctrl.activeSounds.clear();
+        }
+        Thread self = Thread.currentThread();
+        for (Thread t : toInterrupt) {
+            if (t != null && t != self && t.isAlive()) {
+                t.interrupt();
+            }
+        }
+        if (!toStop.isEmpty() && client != null && client.getSoundManager() != null) {
+            client.execute(() -> {
+                for (SoundInstance s : toStop) {
+                    client.getSoundManager().stop(s);
+                }
+            });
+        }
+    }
+
+    private static void runSingleEntry(MinecraftClient client, BlockPos pos, PlaybackController ctrl, long myGen,
+                                       AnnouncementEntry entry, AnnouncementContext context, ClientBlockConfig cfg,
+                                       long taskStartTime, AtomicBoolean abortedOutOfRange, AtomicInteger clipsPlayed) {
+        try {
+            long remainingMs;
+            while ((remainingMs = computeRemainingEntryWaitMs(taskStartTime, entry.getDelaySeconds(), System.currentTimeMillis())) > 0) {
+                if (Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen || abortedOutOfRange.get()) {
+                    return;
+                }
+                if (!isPlayerInRange(client, pos, cfg)) {
+                    if (abortedOutOfRange.compareAndSet(false, true)) {
+                        abortSiblingStreams(client, ctrl, myGen);
+                    }
+                    return;
+                }
+                Thread.sleep(Math.min(50L, remainingMs));
+            }
+            if (Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen || abortedOutOfRange.get()) {
+                return;
+            }
+            if (!isPlayerInRange(client, pos, cfg)) {
+                if (abortedOutOfRange.compareAndSet(false, true)) {
+                    abortSiblingStreams(client, ctrl, myGen);
+                }
+                return;
+            }
+
+            List<SoundData> soundDataList = loadAnnouncementSequence(entry.getJsonName(), context);
+            if (soundDataList.isEmpty()) return;
+
+            int played = playSoundsSequential(client, pos, ctrl, myGen, soundDataList, cfg, abortedOutOfRange);
+            if (played < 0) {
+                if (abortedOutOfRange.compareAndSet(false, true)) {
+                    abortSiblingStreams(client, ctrl, myGen);
+                }
+            } else {
+                clipsPlayed.addAndGet(played);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            LOGGER.debug("[EasyAnnouncement] Entry playback error at {}: {}", pos, e.getMessage());
+        }
+    }
+
     private static void startTaskLocked(MinecraftClient client, BlockPos pos, PlaybackController ctrl,
                                         QueuedAnnouncement task, ClientBlockConfig cfg) {
         final long myGen = ctrl.generation.incrementAndGet();
         ctrl.playing = true;
         ctrl.playingRepeat = task.isRepeat;
 
-        Thread worker = new Thread(() -> {
+        Thread coordinator = new Thread(() -> {
             boolean completedNormally = false;
-            boolean abortedOutOfRange = false;
-            int clipsPlayed = 0;
+            final AtomicBoolean abortedOutOfRange = new AtomicBoolean(false);
+            final AtomicInteger clipsPlayed = new AtomicInteger(0);
             final long taskStartTime = System.currentTimeMillis();
+            List<Thread> childThreads = new ArrayList<>();
             try {
-                // Play each entry SEQUENTIALLY (no overlap) while interpreting delaySeconds as offset from taskStartTime
+                List<AnnouncementEntry> validEntries = new ArrayList<>();
                 for (AnnouncementEntry entry : task.entries) {
-                    if (Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen) break;
-                    if (!isPlayerInRange(client, pos, cfg)) {
-                        abortedOutOfRange = true;
-                        break;
+                    if (entry != null && !entry.isEmpty()) {
+                        validEntries.add(entry);
                     }
-                    if (entry.isEmpty()) continue;
-
-                    long remainingMs;
-                    while ((remainingMs = computeRemainingEntryWaitMs(taskStartTime, entry.getDelaySeconds(), System.currentTimeMillis())) > 0) {
-                        if (Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen) break;
-                        if (!isPlayerInRange(client, pos, cfg)) {
-                            abortedOutOfRange = true;
-                            break;
-                        }
-                        Thread.sleep(Math.min(50L, remainingMs));
-                    }
-                    if (abortedOutOfRange || Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen) break;
-                    if (!isPlayerInRange(client, pos, cfg)) {
-                        abortedOutOfRange = true;
-                        break;
-                    }
-
-                    List<SoundData> soundDataList = loadAnnouncementSequence(entry.getJsonName(), task.context);
-                    if (soundDataList.isEmpty()) continue;
-
-                    int played = playSoundsSequential(client, pos, ctrl, myGen, soundDataList, cfg);
-                    if (played < 0) {
-                        abortedOutOfRange = true;
-                        break;
-                    }
-                    clipsPlayed += played;
                 }
 
-                if (!abortedOutOfRange && clipsPlayed > 0 && !Thread.currentThread().isInterrupted() && ctrl.generation.get() == myGen) {
+                if (validEntries.size() == 1) {
+                    runSingleEntry(client, pos, ctrl, myGen, validEntries.get(0), task.context, cfg, taskStartTime, abortedOutOfRange, clipsPlayed);
+                } else if (validEntries.size() > 1) {
+                    // Launch entries 1..N-1 concurrently so each entry plays strictly at its configured delaySeconds (allowing overlap!)
+                    for (int i = 1; i < validEntries.size(); i++) {
+                        final AnnouncementEntry entry = validEntries.get(i);
+                        Thread entryThread = new Thread(
+                            () -> runSingleEntry(client, pos, ctrl, myGen, entry, task.context, cfg, taskStartTime, abortedOutOfRange, clipsPlayed),
+                            "EA-Entry-" + pos.toShortString() + "-" + i
+                        );
+                        entryThread.setDaemon(true);
+                        boolean started = false;
+                        synchronized (ctrl.lock) {
+                            if (ctrl.generation.get() == myGen && !abortedOutOfRange.get()) {
+                                ctrl.activeThreads.add(entryThread);
+                                started = true;
+                            }
+                        }
+                        if (started) {
+                            childThreads.add(entryThread);
+                            entryThread.start();
+                        }
+                    }
+
+                    // Run entry 0 on coordinator thread concurrently with sibling threads
+                    runSingleEntry(client, pos, ctrl, myGen, validEntries.get(0), task.context, cfg, taskStartTime, abortedOutOfRange, clipsPlayed);
+
+                    // Wait for ALL overlapping entry streams of this task to finish before finishing playback
+                    for (Thread child : childThreads) {
+                        child.join();
+                    }
+                }
+
+                if (!abortedOutOfRange.get() && clipsPlayed.get() > 0 && !Thread.currentThread().isInterrupted() && ctrl.generation.get() == myGen) {
                     completedNormally = true;
                 }
             } catch (InterruptedException e) {
+                for (Thread child : childThreads) {
+                    if (child.isAlive()) child.interrupt();
+                }
                 Thread.currentThread().interrupt();
             } catch (Exception e) {
                 LOGGER.debug("[EasyAnnouncement] Playback worker error at {}: {}", pos, e.getMessage());
@@ -569,8 +660,8 @@ public class AnnounceReceiveFromServer {
                     if (ctrl.generation.get() == myGen) {
                         ctrl.playing = false;
                         ctrl.playingRepeat = false;
-                        ctrl.activeThread = null;
-                        ctrl.activeSound = null;
+                        ctrl.activeThreads.clear();
+                        ctrl.activeSounds.clear();
 
                         ClientBlockConfig nextCfg = resolveConfig(client, pos);
                         QueuedAnnouncement next;
@@ -586,20 +677,24 @@ public class AnnounceReceiveFromServer {
             }
         }, "EA-Player-" + pos.toShortString());
 
-        worker.setDaemon(true);
-        ctrl.activeThread = worker;
-        worker.start();
+        coordinator.setDaemon(true);
+        ctrl.activeThreads.clear();
+        ctrl.activeThreads.add(coordinator);
+        coordinator.start();
     }
 
     private static int playSoundsSequential(MinecraftClient client, BlockPos pos, PlaybackController ctrl, long myGen,
-                                            List<SoundData> soundDataList, ClientBlockConfig cfg) throws InterruptedException {
+                                            List<SoundData> soundDataList, ClientBlockConfig cfg,
+                                            AtomicBoolean abortedOutOfRange) throws InterruptedException {
         SoundManager soundManager = client.getSoundManager();
         if (soundManager == null) return 0;
         Random random = Random.create();
         int playedCount = 0;
 
         for (SoundData soundData : soundDataList) {
-            if (Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen) return playedCount;
+            if (Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen || abortedOutOfRange.get()) {
+                return playedCount;
+            }
             if (!isPlayerInRange(client, pos, cfg)) return -1;
 
             Identifier soundId = soundData.soundPath.contains(":")
@@ -614,51 +709,57 @@ public class AnnounceReceiveFromServer {
             if (instance == null) continue;
 
             synchronized (ctrl.lock) {
-                if (ctrl.generation.get() != myGen) return playedCount;
-                ctrl.activeSound = instance;
+                if (ctrl.generation.get() != myGen || abortedOutOfRange.get()) return playedCount;
+                ctrl.activeSounds.add(instance);
             }
 
             try {
-                client.submit(() -> soundManager.play(instance)).get(2, TimeUnit.SECONDS);
-                playedCount++;
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                return playedCount;
-            } catch (Exception e) {
-                continue;
-            }
-
-            // Wait initial grace period so SoundEngine ticks and registers the active channel
-            Thread.sleep(SOUND_START_GRACE_MS);
-
-            long start = System.currentTimeMillis();
-            while (ctrl.generation.get() == myGen) {
-                if (Thread.currentThread().isInterrupted()) {
-                    client.execute(() -> soundManager.stop(instance));
-                    return playedCount;
-                }
-                if (!isPlayerInRange(client, pos, cfg)) {
-                    client.execute(() -> soundManager.stop(instance));
-                    return -1;
-                }
-                boolean playing;
                 try {
-                    CompletableFuture<Boolean> fut = client.submit(() -> soundManager.isPlaying(instance));
-                    playing = fut.get(1, TimeUnit.SECONDS);
+                    client.submit(() -> soundManager.play(instance)).get(2, TimeUnit.SECONDS);
+                    playedCount++;
                 } catch (InterruptedException ie) {
-                    client.execute(() -> soundManager.stop(instance));
                     Thread.currentThread().interrupt();
                     return playedCount;
                 } catch (Exception e) {
-                    break;
+                    continue;
                 }
-                if (!playing) break;
 
-                if (System.currentTimeMillis() - start > MAX_SINGLE_SOUND_MS) {
-                    client.execute(() -> soundManager.stop(instance));
-                    break;
+                // Wait initial grace period so SoundEngine ticks and registers the active channel
+                Thread.sleep(SOUND_START_GRACE_MS);
+
+                long start = System.currentTimeMillis();
+                while (ctrl.generation.get() == myGen && !abortedOutOfRange.get()) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        client.execute(() -> soundManager.stop(instance));
+                        return playedCount;
+                    }
+                    if (!isPlayerInRange(client, pos, cfg)) {
+                        client.execute(() -> soundManager.stop(instance));
+                        return -1;
+                    }
+                    boolean playing;
+                    try {
+                        CompletableFuture<Boolean> fut = client.submit(() -> soundManager.isPlaying(instance));
+                        playing = fut.get(1, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        client.execute(() -> soundManager.stop(instance));
+                        Thread.currentThread().interrupt();
+                        return playedCount;
+                    } catch (Exception e) {
+                        break;
+                    }
+                    if (!playing) break;
+
+                    if (System.currentTimeMillis() - start > MAX_SINGLE_SOUND_MS) {
+                        client.execute(() -> soundManager.stop(instance));
+                        break;
+                    }
+                    Thread.sleep(50L);
                 }
-                Thread.sleep(50L);
+            } finally {
+                synchronized (ctrl.lock) {
+                    ctrl.activeSounds.remove(instance);
+                }
             }
         }
         return playedCount;
@@ -687,6 +788,49 @@ public class AnnounceReceiveFromServer {
         }
     }
 
+    /**
+     * Test hook for exercising concurrent timestamp-scheduled multi-entry overlapping playback.
+     */
+    public static void enqueueParallelEntriesForTest(BlockPos pos, boolean isRepeat, long playbackId,
+                                                     List<Integer> delaysMs, List<Runnable> bodies) {
+        Runnable parallelRunner = () -> {
+            long startMs = System.currentTimeMillis();
+            List<Thread> workers = new ArrayList<>();
+            for (int i = 0; i < bodies.size(); i++) {
+                final int delayMs = Math.max(0, delaysMs.get(i));
+                final Runnable entryBody = bodies.get(i);
+                Thread t = new Thread(() -> {
+                    try {
+                        long remaining;
+                        while ((remaining = (startMs + delayMs) - System.currentTimeMillis()) > 0) {
+                            Thread.sleep(Math.min(10L, remaining));
+                        }
+                        if (entryBody != null) {
+                            entryBody.run();
+                        }
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }, "EA-TestEntry-" + playbackId + "-" + i);
+                t.setDaemon(true);
+                workers.add(t);
+                t.start();
+            }
+            for (Thread t : workers) {
+                try {
+                    t.join();
+                } catch (InterruptedException ie) {
+                    for (Thread w : workers) {
+                        if (w.isAlive()) w.interrupt();
+                    }
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        };
+        enqueueForTest(pos, isRepeat, playbackId, parallelRunner);
+    }
+
     private static void startTestTaskLocked(PlaybackController ctrl, boolean isRepeat, long playbackId, Runnable body) {
         final long myGen = ctrl.generation.incrementAndGet();
         ctrl.playing = true;
@@ -701,8 +845,8 @@ public class AnnounceReceiveFromServer {
                     if (ctrl.generation.get() == myGen) {
                         ctrl.playing = false;
                         ctrl.playingRepeat = false;
-                        ctrl.activeThread = null;
-                        ctrl.activeSound = null;
+                        ctrl.activeThreads.clear();
+                        ctrl.activeSounds.clear();
                         QueuedAnnouncement next = ctrl.triggerQueue.pollFirst();
                         if (next != null) {
                             startTestTaskLocked(ctrl, next.isRepeat, next.playbackId, next.testBody);
@@ -712,7 +856,8 @@ public class AnnounceReceiveFromServer {
             }
         }, "EA-TestPlayer-" + playbackId);
         worker.setDaemon(true);
-        ctrl.activeThread = worker;
+        ctrl.activeThreads.clear();
+        ctrl.activeThreads.add(worker);
         worker.start();
     }
 
@@ -1200,14 +1345,13 @@ public class AnnounceReceiveFromServer {
         } catch (Throwable ignored) {}
 
         double maxEndSeconds = 0.0;
-        double runningEndSeconds = 0.0;
         for (AnnouncementEntry entry : repeatEntries) {
             if (entry == null || entry.isEmpty()) continue;
-            double startSec = Math.max(runningEndSeconds, Math.max(0, entry.getDelaySeconds()));
+            double startSec = Math.max(0, entry.getDelaySeconds());
             double durationSec = estimateJsonDurationSeconds(client, entry.getJsonName());
-            runningEndSeconds = startSec + durationSec;
-            if (runningEndSeconds > maxEndSeconds) {
-                maxEndSeconds = runningEndSeconds;
+            double endSec = startSec + durationSec;
+            if (endSec > maxEndSeconds) {
+                maxEndSeconds = endSec;
             }
         }
         int computed = (int) Math.ceil(maxEndSeconds);

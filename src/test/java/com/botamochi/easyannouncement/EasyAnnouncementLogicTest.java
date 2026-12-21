@@ -443,7 +443,7 @@ class EasyAnnouncementLogicTest {
         BlockPos pos = new BlockPos(999, 64, 999);
         List<String> events = Collections.synchronizedList(new ArrayList<>());
         CountDownLatch repeatStarted = new CountDownLatch(1);
-        AtomicBoolean repeatInterrupted = new AtomicBoolean(false);
+        CountDownLatch repeatInterruptedLatch = new CountDownLatch(1);
         CountDownLatch trigger1Started = new CountDownLatch(1);
         CountDownLatch allowTrigger1Finish = new CountDownLatch(1);
         CountDownLatch trigger2Done = new CountDownLatch(1);
@@ -456,8 +456,8 @@ class EasyAnnouncementLogicTest {
                 try {
                     Thread.sleep(5000L);
                 } catch (InterruptedException e) {
-                    repeatInterrupted.set(true);
                     events.add("repeat_interrupted");
+                    repeatInterruptedLatch.countDown();
                 }
             });
             assertTrue(repeatStarted.await(2, TimeUnit.SECONDS));
@@ -485,7 +485,7 @@ class EasyAnnouncementLogicTest {
             allowTrigger1Finish.countDown();
             assertTrue(trigger2Done.await(2, TimeUnit.SECONDS));
 
-            assertTrue(repeatInterrupted.get(), "Trigger should interrupt active repeat");
+            assertTrue(repeatInterruptedLatch.await(2, TimeUnit.SECONDS), "Trigger should interrupt active repeat");
             assertFalse(events.contains("dropped_repeat"), "Repeat must not run during trigger");
             assertTrue(events.indexOf("trigger1_end") < events.indexOf("trigger2_run"),
                 "Trigger 2 must run strictly after Trigger 1 finishes");
@@ -599,6 +599,53 @@ class EasyAnnouncementLogicTest {
         double lum = 0.299 * r + 0.587 * g + 0.114 * b;
         assertTrue(lum >= 85.0, "Dark route color should be lifted for button legibility, got lum=" + lum);
         assertEquals(0xFF5500, RouteSelectionScreen.ensureReadableRouteColor(0xFF5500));
+    }
+
+    @Test
+    void testParallelMultiEntryOverlappingPlaybackFollowsExactDelayTimestamps() throws Exception {
+        BlockPos pos = new BlockPos(777, 64, 777);
+        List<String> events = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch entryBStarted = new CountDownLatch(1);
+        CountDownLatch queuedTriggerDone = new CountDownLatch(1);
+        AtomicBoolean entryAFinished = new AtomicBoolean(false);
+        AtomicBoolean overlappedWhileAStillRunning = new AtomicBoolean(false);
+
+        try {
+            // Task 1: Entry A starts at t=0ms (runs ~250ms), Entry B starts at t=60ms (runs ~150ms) -> MUST overlap!
+            AnnounceReceiveFromServer.enqueueParallelEntriesForTest(
+                pos, false, 10L,
+                List.of(0, 60),
+                List.of(
+                    () -> {
+                        events.add("A_start");
+                        try { Thread.sleep(250L); } catch (InterruptedException ignored) {}
+                        entryAFinished.set(true);
+                        events.add("A_end");
+                    },
+                    () -> {
+                        events.add("B_start");
+                        overlappedWhileAStillRunning.set(!entryAFinished.get());
+                        entryBStarted.countDown();
+                        try { Thread.sleep(150L); } catch (InterruptedException ignored) {}
+                        events.add("B_end");
+                    }
+                )
+            );
+            assertTrue(entryBStarted.await(2, TimeUnit.SECONDS));
+
+            // Task 2: Queued second trigger must wait until BOTH A and B finish!
+            AnnounceReceiveFromServer.enqueueForTest(pos, false, 11L, () -> {
+                events.add("Task2_run");
+                queuedTriggerDone.countDown();
+            });
+            assertTrue(queuedTriggerDone.await(3, TimeUnit.SECONDS));
+
+            assertTrue(overlappedWhileAStillRunning.get(), "Entry B (delay=60ms) must start while Entry A (250ms) is still playing!");
+            assertTrue(events.indexOf("A_end") < events.indexOf("Task2_run"), "Queued Task 2 must wait for Entry A");
+            assertTrue(events.indexOf("B_end") < events.indexOf("Task2_run"), "Queued Task 2 must wait for Entry B");
+        } finally {
+            AnnounceReceiveFromServer.stopForTest(pos);
+        }
     }
 
     @Test

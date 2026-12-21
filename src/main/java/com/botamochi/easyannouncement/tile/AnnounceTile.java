@@ -366,11 +366,11 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
     }
 
     private long computePlaybackTimeoutMs(List<AnnouncementEntry> entries) {
-        long extraDelay = 0;
+        long maxDelayMs = 0;
         for (AnnouncementEntry e : entries) {
-            extraDelay += Math.max(0, e.getDelaySeconds()) * 1000L;
+            maxDelayMs = Math.max(maxDelayMs, Math.max(0, e.getDelaySeconds()) * 1000L);
         }
-        return BASE_PLAYBACK_TIMEOUT_MS + extraDelay;
+        return BASE_PLAYBACK_TIMEOUT_MS + maxDelayMs;
     }
 
     // ========================================================================
