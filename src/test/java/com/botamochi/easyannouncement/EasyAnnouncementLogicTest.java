@@ -2,18 +2,36 @@ package com.botamochi.easyannouncement;
 
 import com.botamochi.easyannouncement.client.AnnounceReceiveFromServer;
 import com.botamochi.easyannouncement.client.MainScreen;
+import com.botamochi.easyannouncement.client.PlatformSelectionScreen;
 import com.botamochi.easyannouncement.data.AnnouncementEntry;
 import com.botamochi.easyannouncement.network.AnnounceSendToClient;
 import com.botamochi.easyannouncement.tile.AnnounceTile;
+import com.botamochi.easyannouncement.world.AnnounceTilePositionsSavedData;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import io.netty.buffer.Unpooled;
 import net.minecraft.nbt.NbtCompound;
 import net.minecraft.network.PacketByteBuf;
 import net.minecraft.util.math.BlockPos;
 import org.junit.jupiter.api.Test;
 
+import java.io.StringReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -340,5 +358,234 @@ class EasyAnnouncementLogicTest {
         assertArrayEquals(new int[]{10, 64, -20, 30, 80, 40}, MainScreen.parseAllPositions("10,64,-20 30,80,40"));
         assertArrayEquals(new int[]{5, 64, -8, 5, 64, -8}, MainScreen.parseAllPositions("5 64 -8"));
         assertNull(MainScreen.parseAllPositions("bad"));
+    }
+
+    @Test
+    void testMultiSidingSameDepartureIndexDifferentArrivalTimes() {
+        long firstArrival = 1_700_000_000_000L;
+        // Same train with 4s ETA jitter -> still considered the same train (deduplicated)
+        assertTrue(AnnounceTile.isSameTrainArrival(firstArrival, firstArrival + 4_000L));
+        assertTrue(AnnounceTile.isSameTrainArrival(firstArrival, firstArrival - 10_000L));
+        // Second siding on the same route with same departureIndex arriving 30s later -> distinct train!
+        assertFalse(AnnounceTile.isSameTrainArrival(firstArrival, firstArrival + 30_000L));
+        assertFalse(AnnounceTile.isSameTrainArrival(null, firstArrival));
+    }
+
+    @Test
+    void testSanitizeSoundIdentifierStripsLeadingTrailingDotsButKeepsInternalDots() {
+        // Fixes CNR startremind.json / startremind_se.json "c_ofthetrain." trailing dot bug
+        assertEquals("easyannouncement:c_ofthetrain", AnnounceReceiveFromServer.sanitizeSoundIdentifier("easyannouncement:c_ofthetrain."));
+        assertEquals("easyannouncement:c_ofthetrain", AnnounceReceiveFromServer.sanitizeSoundIdentifier("  easyannouncement:..c_ofthetrain..  "));
+        assertEquals("c_ofthetrain", AnnounceReceiveFromServer.sanitizeSoundIdentifier("c_ofthetrain."));
+        // Preserves valid internal dots in vanilla/mod sound event IDs
+        assertEquals("minecraft:block.note_block.pling", AnnounceReceiveFromServer.sanitizeSoundIdentifier("minecraft:block.note_block.pling"));
+        assertEquals("", AnnounceReceiveFromServer.sanitizeSoundIdentifier("easyannouncement:..."));
+    }
+
+    @Test
+    void testParseAnnouncementJsonSoundPathSoundIdAndDuration() {
+        String json = """
+            {
+              "sounds": [
+                { "soundPath": "  c_ofthetrain.  ", "duration": 2.5 },
+                { "soundId": "mtr:bell", "duration": 1.2 },
+                { "soundPath": "   " },
+                "not_an_object",
+                { "soundPath": "custom/clip", "duration": -3.0 }
+              ]
+            }
+            """;
+        List<AnnounceReceiveFromServer.SoundStep> steps = AnnounceReceiveFromServer.parseAnnouncementJson(
+            new StringReader(json), "easyannouncement"
+        );
+        assertEquals(3, steps.size());
+        assertEquals("easyannouncement:c_ofthetrain.", steps.get(0).soundPath);
+        assertEquals(2.5, steps.get(0).durationSeconds, 0.001);
+        assertEquals("easyannouncement:c_ofthetrain", AnnounceReceiveFromServer.sanitizeSoundIdentifier(steps.get(0).soundPath));
+        assertEquals("mtr:bell", steps.get(1).soundPath);
+        assertEquals(1.2, steps.get(1).durationSeconds, 0.001);
+        assertEquals("easyannouncement:custom/clip", steps.get(2).soundPath);
+        assertEquals(0.0, steps.get(2).durationSeconds, 0.001);
+    }
+
+    @Test
+    void testPlatformNaturalNumericSorting() {
+        List<String> platforms = new ArrayList<>(List.of("10", "2", "1", "23", "11", "20", "A", "Platform 3"));
+        platforms.sort(PlatformSelectionScreen::comparePlatformNames);
+        assertEquals(List.of("1", "2", "Platform 3", "10", "11", "20", "23", "A"), platforms);
+    }
+
+    @Test
+    void testMultiplayerAnnouncementFinishedWaitsForAllActiveListeners() {
+        AnnounceTile tile = AnnounceTile.createForTest(new BlockPos(0, 64, 0));
+        UUID playerA = UUID.randomUUID();
+        UUID playerB = UUID.randomUUID();
+
+        long playbackId = tile.startSimulatedTriggerForTest(List.of(playerA, playerB), System.currentTimeMillis());
+        assertTrue(tile.isTriggerPlaying());
+
+        // Stale playbackId must be ignored
+        tile.onAnnouncementFinished(playerA, playbackId - 1);
+        assertTrue(tile.isTriggerPlaying());
+
+        // Player A finishes early -> Player B is still listening, so lock MUST stay active
+        tile.onAnnouncementFinished(playerA, playbackId);
+        assertTrue(tile.isTriggerPlaying());
+
+        // Player B finishes -> all listeners done, lock released!
+        tile.onAnnouncementFinished(playerB, playbackId);
+        assertFalse(tile.isTriggerPlaying());
+    }
+
+    @Test
+    void testPlaybackControllerTriggerPreemptsRepeatAndQueuesSecondTrigger() throws Exception {
+        BlockPos pos = new BlockPos(999, 64, 999);
+        List<String> events = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch repeatStarted = new CountDownLatch(1);
+        AtomicBoolean repeatInterrupted = new AtomicBoolean(false);
+        CountDownLatch trigger1Started = new CountDownLatch(1);
+        CountDownLatch allowTrigger1Finish = new CountDownLatch(1);
+        CountDownLatch trigger2Done = new CountDownLatch(1);
+
+        try {
+            // 1. Start repeat
+            AnnounceReceiveFromServer.enqueueForTest(pos, true, 1L, () -> {
+                events.add("repeat_start");
+                repeatStarted.countDown();
+                try {
+                    Thread.sleep(5000L);
+                } catch (InterruptedException e) {
+                    repeatInterrupted.set(true);
+                    events.add("repeat_interrupted");
+                }
+            });
+            assertTrue(repeatStarted.await(2, TimeUnit.SECONDS));
+
+            // 2. Trigger 1 preempts repeat immediately
+            AnnounceReceiveFromServer.enqueueForTest(pos, false, 2L, () -> {
+                events.add("trigger1_start");
+                trigger1Started.countDown();
+                try {
+                    allowTrigger1Finish.await(2, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {}
+                events.add("trigger1_end");
+            });
+            assertTrue(trigger1Started.await(2, TimeUnit.SECONDS));
+
+            // 3. Repeat arriving while trigger is playing is dropped
+            AnnounceReceiveFromServer.enqueueForTest(pos, true, 3L, () -> events.add("dropped_repeat"));
+
+            // 4. Trigger 2 queues behind Trigger 1
+            AnnounceReceiveFromServer.enqueueForTest(pos, false, 4L, () -> {
+                events.add("trigger2_run");
+                trigger2Done.countDown();
+            });
+
+            allowTrigger1Finish.countDown();
+            assertTrue(trigger2Done.await(2, TimeUnit.SECONDS));
+
+            assertTrue(repeatInterrupted.get(), "Trigger should interrupt active repeat");
+            assertFalse(events.contains("dropped_repeat"), "Repeat must not run during trigger");
+            assertTrue(events.indexOf("trigger1_end") < events.indexOf("trigger2_run"),
+                "Trigger 2 must run strictly after Trigger 1 finishes");
+        } finally {
+            AnnounceReceiveFromServer.stopForTest(pos);
+        }
+    }
+
+    @Test
+    void testSavedDataNbtRoundTripAndConcurrency() throws Exception {
+        AnnounceTilePositionsSavedData data = new AnnounceTilePositionsSavedData();
+        CountDownLatch done = new CountDownLatch(2);
+        List<Throwable> errors = Collections.synchronizedList(new ArrayList<>());
+
+        Thread writer = new Thread(() -> {
+            try {
+                for (int i = 0; i < 200; i++) {
+                    data.addPosition(new BlockPos(i, 64, i));
+                    if (i % 5 == 0) {
+                        data.removePosition(new BlockPos(i / 2, 64, i / 2));
+                    }
+                }
+            } catch (Throwable t) {
+                errors.add(t);
+            } finally {
+                done.countDown();
+            }
+        });
+        Thread serializer = new Thread(() -> {
+            try {
+                for (int i = 0; i < 100; i++) {
+                    NbtCompound tag = new NbtCompound();
+                    data.writeNbt(tag);
+                }
+            } catch (Throwable t) {
+                errors.add(t);
+            } finally {
+                done.countDown();
+            }
+        });
+        writer.start();
+        serializer.start();
+        assertTrue(done.await(5, TimeUnit.SECONDS));
+        assertTrue(errors.isEmpty(), "Concurrent SavedData access threw: " + errors);
+
+        NbtCompound saved = new NbtCompound();
+        data.writeNbt(saved);
+        AnnounceTilePositionsSavedData restored = AnnounceTilePositionsSavedData.fromNbt(saved);
+        assertEquals(data.getPositions(), restored.getPositions());
+    }
+
+    @Test
+    void testAllFiveLocaleFilesValidJsonNoDuplicatesAndIdenticalKeys() throws Exception {
+        Path langDir = Path.of("src/main/resources/assets/easyannouncement/lang");
+        List<String> locales = List.of("en_us.json", "zh_hk.json", "zh_tw.json", "zh_cn.json", "ja_jp.json");
+        Pattern keyPattern = Pattern.compile("^\\s*\"([^\"]+)\"\\s*:", Pattern.MULTILINE);
+
+        Set<String> referenceKeys = null;
+        for (String file : locales) {
+            String content = Files.readString(langDir.resolve(file), StandardCharsets.UTF_8);
+            JsonObject obj = JsonParser.parseString(content).getAsJsonObject();
+
+            // Check no duplicate keys in raw JSON text
+            Set<String> seenKeys = new HashSet<>();
+            Matcher m = keyPattern.matcher(content);
+            while (m.find()) {
+                String k = m.group(1);
+                assertTrue(seenKeys.add(k), "Duplicate key '" + k + "' in " + file);
+            }
+
+            if (referenceKeys == null) {
+                referenceKeys = new HashSet<>(obj.keySet());
+            } else {
+                assertEquals(referenceKeys, obj.keySet(), "Key mismatch in " + file);
+            }
+        }
+        assertNotNull(referenceKeys);
+        assertTrue(referenceKeys.contains("gui.easyannouncement.done"));
+    }
+
+    @Test
+    void testMainScreenHandlerCanUseChecksRemovedTileAndRange() {
+        AnnounceTile tile = AnnounceTile.createForTest(new BlockPos(10, 64, 20));
+        assertTrue(AnnounceTile.isUsableAt(tile, 12.0, 64.0, 20.5));
+        assertFalse(AnnounceTile.isUsableAt(tile, 25.0, 64.0, 20.5));
+
+        tile.markRemoved();
+        assertFalse(AnnounceTile.isUsableAt(tile, 10.5, 64.5, 20.5));
+        assertFalse(AnnounceTile.isUsableAt(null, 10.5, 64.5, 20.5));
+    }
+
+    @Test
+    void testScreenOpeningDataReadMatchesWrite() {
+        BlockPos pos = new BlockPos(42, 70, -88);
+        AnnounceTile tile = AnnounceTile.createForTest(pos);
+        PacketByteBuf buf = new PacketByteBuf(Unpooled.buffer());
+        tile.writeScreenOpeningData(null, buf);
+
+        assertEquals(pos, buf.readBlockPos());
+        assertFalse(buf.readBoolean());
+        assertEquals(0, buf.readableBytes());
+        buf.release();
     }
 }

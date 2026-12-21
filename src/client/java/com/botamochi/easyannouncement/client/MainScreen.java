@@ -395,11 +395,25 @@ public class MainScreen extends Screen implements ScreenHandlerProvider<MainScre
         return super.mouseScrolled(mouseX, mouseY, amount);
     }
 
-    private AnnounceTile getAnnounceTile() {
-        if (handler.getBlockEntity() instanceof AnnounceTile) {
-            return (AnnounceTile) handler.getBlockEntity();
+    public boolean isForBlockPos(BlockPos pos) {
+        AnnounceTile tile = getAnnounceTile();
+        return tile != null && pos != null && tile.getPos().equals(pos);
+    }
+
+    public void reloadFromTile() {
+        if (this.client != null) {
+            this.init();
         }
-        return null;
+    }
+
+    private AnnounceTile getAnnounceTile() {
+        AnnounceTile handlerTile = handler.getBlockEntity();
+        if (handlerTile != null && this.client != null && this.client.world != null) {
+            if (this.client.world.getBlockEntity(handlerTile.getPos()) instanceof AnnounceTile liveTile) {
+                return liveTile;
+            }
+        }
+        return handlerTile;
     }
 
     // Auto-save when closing the screen

@@ -236,7 +236,7 @@ public class AnnounceSendToClient {
                 if (!player.getWorld().isChunkLoaded(pos)) return;
                 BlockEntity blockEntity = player.getWorld().getBlockEntity(pos);
                 if (blockEntity instanceof AnnounceTile announceTile) {
-                    announceTile.onAnnouncementFinished(playbackId);
+                    announceTile.onAnnouncementFinished(player.getUuid(), playbackId);
                 }
             });
         });

@@ -14,11 +14,14 @@ public class EAScreenHandlers {
         MAIN_SCREEN_HANDLER = ScreenHandlerRegistry.registerExtended(
                 new Identifier("easyannouncement", "main_screen_handler"),
                 (syncId, inventory, buf) -> {
-                    BlockEntity be = inventory.player.getWorld().getBlockEntity(buf.readBlockPos());
-                    if (be instanceof AnnounceTile) {
-                        return new MainScreenHandler(syncId, inventory, (AnnounceTile) be);
+                    net.minecraft.util.math.BlockPos pos = buf.readBlockPos();
+                    boolean needsLegacy = buf.readableBytes() >= 1 && buf.readBoolean();
+                    BlockEntity be = inventory.player.getWorld().getBlockEntity(pos);
+                    if (be instanceof AnnounceTile tile) {
+                        return new MainScreenHandler(syncId, inventory, tile);
                     }
-                    return null;
+                    AnnounceTile fallback = new AnnounceTile(pos, inventory.player.getWorld().getBlockState(pos));
+                    return new MainScreenHandler(syncId, inventory, fallback);
                 }
         );
     }

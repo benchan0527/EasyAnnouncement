@@ -45,7 +45,8 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
     private static final Logger LOGGER = LoggerFactory.getLogger("EasyAnnouncement");
 
     public static final long TRIGGER_CATCHUP_WINDOW_MS = 4000L;
-    public static final long TRAIN_DEDUP_EXPIRY_MS = 120_000L;
+    public static final long TRAIN_DEDUP_EXPIRY_MS = 45_000L;
+    public static final long SAME_TRAIN_ARRIVAL_TOLERANCE_MS = 25_000L;
     public static final long COPY_CROSS_STATION_THRESHOLD_SQ = 32L * 32L;
     public static final int COPY_MAX_VERTICAL_DELTA = 6;
     private static final long MIN_TRIGGER_INTERVAL_MS = 1000L;
@@ -91,9 +92,20 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
     private long lastAutoDetectRequestTime = 0;
     private long autoDetectCooldownMs = AUTO_DETECT_INTERVAL_MS;
 
-    // Stable per-train deduplication: key = platformId:routeId:departureIndex -> triggeredAtMs
-    private final Map<String, Long> triggeredTrains = new HashMap<>();
+    // Stable per-train deduplication: key = platformId:routeId:departureIndex -> TriggeredTrainRecord
+    private static final class TriggeredTrainRecord {
+        final long triggeredAtMs;
+        final long arrivalMs;
+
+        TriggeredTrainRecord(long triggeredAtMs, long arrivalMs) {
+            this.triggeredAtMs = triggeredAtMs;
+            this.arrivalMs = arrivalMs;
+        }
+    }
+
+    private final Map<String, TriggeredTrainRecord> triggeredTrains = new HashMap<>();
     private final Set<UUID> configSentPlayers = new HashSet<>();
+    private final Set<UUID> activePlaybackListeners = new HashSet<>();
 
     // Kept for backward compatibility with older packet signatures
     public static class ClientArrivalData {
@@ -158,6 +170,7 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         lastAutoDetectRequestTime = 0;
         autoDetectCooldownMs = AUTO_DETECT_INTERVAL_MS;
         configSentPlayers.clear();
+        activePlaybackListeners.clear();
     }
 
     @Override
@@ -184,6 +197,14 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
 
     public static String buildTrainKey(long platformId, long routeId, long departureIndex) {
         return platformId + ":" + routeId + ":" + departureIndex;
+    }
+
+    /**
+     * Multi-siding dedup guard: different sidings on the same route can share departureIndex (0, 1, ...),
+     * so treat two records with the same key as the same train only when their arrival times are within 25s.
+     */
+    public static boolean isSameTrainArrival(Long previousArrivalMs, long currentArrivalMs) {
+        return previousArrivalMs != null && Math.abs(currentArrivalMs - previousArrivalMs) < SAME_TRAIN_ARRIVAL_TOLERANCE_MS;
     }
 
     public static final class ArrivalCandidate {
@@ -369,16 +390,23 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         // Recover if a client disconnected before sending ANNOUNCEMENT_FINISHED_ID
         if ((isTriggerPlaying || isRepeatPlaying) && playbackStartTime > 0
             && (currentTime - playbackStartTime > currentPlaybackTimeoutMs)) {
-            isTriggerPlaying = false;
-            isRepeatPlaying = false;
-            playbackStartTime = 0;
-            lastTriggerEndTime = currentTime;
-            int effectiveInterval = Math.max(repeatIntervalSeconds, MIN_REPEAT_INTERVAL_SECONDS);
-            nextRepeatTime = currentTime + (effectiveInterval * 1000L);
+            finishActivePlayback(currentTime);
         }
 
         // Collect eligible players in this world & range
         List<ServerPlayerEntity> eligiblePlayers = getEligiblePlayers(serverWorld, pos);
+
+        // Prune active listeners who left range or disconnected; release lock immediately if nobody is listening
+        if ((isTriggerPlaying || isRepeatPlaying) && !activePlaybackListeners.isEmpty()) {
+            Set<UUID> eligibleUuids = new HashSet<>();
+            for (ServerPlayerEntity p : eligiblePlayers) {
+                eligibleUuids.add(p.getUuid());
+            }
+            activePlaybackListeners.retainAll(eligibleUuids);
+            if (activePlaybackListeners.isEmpty()) {
+                finishActivePlayback(currentTime);
+            }
+        }
 
         // Sync config packet to players entering range (for client volume/range/boundingBox)
         for (ServerPlayerEntity player : eligiblePlayers) {
@@ -424,7 +452,7 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         }
 
         // Prune expired train dedup entries
-        triggeredTrains.entrySet().removeIf(e -> currentTime - e.getValue() > TRAIN_DEDUP_EXPIRY_MS);
+        triggeredTrains.entrySet().removeIf(e -> currentTime - e.getValue().triggeredAtMs > TRAIN_DEDUP_EXPIRY_MS);
 
         boolean hasTriggerEntries = !announcementEntries.isEmpty();
         boolean triggeredThisTick = false;
@@ -437,12 +465,14 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
                 long departureMs = resp.getDeparture() - millisOffset;
                 long timeUntilArrivalMs = arrivalMs - currentTime;
                 String trainKey = buildTrainKey(resp.getPlatformId(), resp.getRouteId(), resp.getDepartureIndex());
+                TriggeredTrainRecord prevRecord = triggeredTrains.get(trainKey);
+                boolean alreadyTriggered = prevRecord != null && isSameTrainArrival(prevRecord.arrivalMs, arrivalMs);
 
-                if (!triggeredTrains.containsKey(trainKey)
+                if (!alreadyTriggered
                     && shouldTriggerTrain(timeUntilArrivalMs, departureMs, currentTime, seconds)
                     && currentTime - lastAnnounceTriggerTime >= MIN_TRIGGER_INTERVAL_MS) {
 
-                    triggeredTrains.put(trainKey, currentTime);
+                    triggeredTrains.put(trainKey, new TriggeredTrainRecord(currentTime, arrivalMs));
                     lastAnnounceTriggerTime = currentTime;
                     triggeredThisTick = true;
 
@@ -459,6 +489,7 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
                     playbackStartTime = currentTime;
                     currentPlaybackTimeoutMs = computePlaybackTimeoutMs(announcementEntries);
                     nextRepeatTime = Long.MAX_VALUE;
+                    activePlaybackListeners.clear();
 
                     long timeForDisplay = departureMs > arrivalMs ? departureMs : arrivalMs;
                     String[] hhmm = formatLocalHhMm(timeForDisplay, ZoneId.systemDefault());
@@ -469,6 +500,7 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
                     int stationIdxHint = resp.getIsTerminating() ? -2 : -1;
 
                     for (ServerPlayerEntity player : eligiblePlayers) {
+                        activePlaybackListeners.add(player.getUuid());
                         AnnounceSendToClient.sendAnnounceStartPacket(
                             player, selectedPlatformIds, pos, announcementEntries,
                             dest, routeNumber, hhmm[0], hhmm[1],
@@ -512,6 +544,7 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         currentPlaybackTimeoutMs = computePlaybackTimeoutMs(repeatEntries);
         lastRepeatTriggerTime = currentTime;
         nextRepeatTime = currentTime + (effectiveInterval * 1000L);
+        activePlaybackListeners.clear();
 
         String dest = "";
         String routeName = "";
@@ -534,6 +567,7 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         }
 
         for (ServerPlayerEntity player : eligiblePlayers) {
+            activePlaybackListeners.add(player.getUuid());
             AnnounceSendToClient.sendAnnounceStartPacket(
                 player, selectedPlatformIds, pos, repeatEntries,
                 dest, routeNumber, hhmm[0], hhmm[1],
@@ -564,25 +598,66 @@ public class AnnounceTile extends BlockEntity implements ExtendedScreenHandlerFa
         );
     }
 
-    public void onAnnouncementFinished(long playbackId) {
-        // Ignore stale finish notifications from earlier playbacks or duplicate multiplayer clients
+    private void finishActivePlayback(long now) {
+        isTriggerPlaying = false;
+        isRepeatPlaying = false;
+        playbackStartTime = 0;
+        activePlaybackListeners.clear();
+        lastTriggerEndTime = now;
+        int effectiveInterval = Math.max(repeatIntervalSeconds, MIN_REPEAT_INTERVAL_SECONDS);
+        nextRepeatTime = now + (effectiveInterval * 1000L);
+    }
+
+    public void onAnnouncementFinished(UUID playerUuid, long playbackId) {
+        // Ignore stale finish notifications from earlier playbacks
         if (playbackId > 0 && playbackId != activePlaybackId) {
             return;
         }
         if (!isTriggerPlaying && !isRepeatPlaying) {
             return;
         }
-        long now = System.currentTimeMillis();
-        isTriggerPlaying = false;
-        isRepeatPlaying = false;
-        playbackStartTime = 0;
-        lastTriggerEndTime = now;
-        int effectiveInterval = Math.max(repeatIntervalSeconds, MIN_REPEAT_INTERVAL_SECONDS);
-        nextRepeatTime = now + (effectiveInterval * 1000L);
+        if (playerUuid != null && !activePlaybackListeners.isEmpty()) {
+            activePlaybackListeners.remove(playerUuid);
+            if (!activePlaybackListeners.isEmpty()) {
+                // Other players in range are still listening to this announcement
+                return;
+            }
+        }
+        finishActivePlayback(System.currentTimeMillis());
+    }
+
+    public void onAnnouncementFinished(long playbackId) {
+        onAnnouncementFinished(null, playbackId);
     }
 
     public void onAnnouncementFinished() {
-        onAnnouncementFinished(activePlaybackId);
+        onAnnouncementFinished(null, activePlaybackId);
+    }
+
+    public long startSimulatedTriggerForTest(List<UUID> listenerUuids, long nowMs) {
+        long playbackId = ++activePlaybackId;
+        isTriggerPlaying = true;
+        isRepeatPlaying = false;
+        playbackStartTime = nowMs;
+        activePlaybackListeners.clear();
+        if (listenerUuids != null) {
+            activePlaybackListeners.addAll(listenerUuids);
+        }
+        return playbackId;
+    }
+
+    public boolean isTriggerPlaying() { return isTriggerPlaying; }
+    public boolean isRepeatPlaying() { return isRepeatPlaying; }
+    public long getActivePlaybackId() { return activePlaybackId; }
+
+    public static boolean isUsableAt(AnnounceTile tile, double px, double py, double pz) {
+        if (tile == null || tile.isRemoved()) {
+            return false;
+        }
+        double dx = px - (tile.getPos().getX() + 0.5);
+        double dy = py - (tile.getPos().getY() + 0.5);
+        double dz = pz - (tile.getPos().getZ() + 0.5);
+        return (dx * dx + dy * dy + dz * dz) <= 64.0;
     }
 
     public void onAutoDetectEmpty() {

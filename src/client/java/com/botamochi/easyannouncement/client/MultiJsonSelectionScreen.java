@@ -172,8 +172,6 @@ public class MultiJsonSelectionScreen extends Screen {
         
         // Sort the list for better organization
         availableJsonFiles.sort(String::compareToIgnoreCase);
-        
-        System.out.println("[EasyAnnouncement] Loaded " + availableJsonFiles.size() + " sounds/JSONs from sounds.json and sounds folder");
     }
     
     /**
@@ -392,8 +390,13 @@ public class MultiJsonSelectionScreen extends Screen {
     
     private void updateEntryDelay(int index, String text) {
         if (index >= workingEntries.size()) return;
+        String trimmed = text == null ? "" : text.trim();
+        if (trimmed.isEmpty()) {
+            workingEntries.get(index).setDelaySeconds(0);
+            return;
+        }
         try {
-            int delay = Integer.parseInt(text);
+            int delay = Integer.parseInt(trimmed);
             workingEntries.get(index).setDelaySeconds(Math.max(0, delay));
         } catch (NumberFormatException e) {
             // Invalid input, ignore
@@ -460,6 +463,11 @@ public class MultiJsonSelectionScreen extends Screen {
         }
 
         close();
+    }
+
+    @Override
+    public boolean shouldPause() {
+        return false;
     }
 
     @Override

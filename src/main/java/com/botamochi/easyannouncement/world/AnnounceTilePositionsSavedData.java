@@ -35,7 +35,7 @@ public class AnnounceTilePositionsSavedData extends PersistentState {
     }
 
     @Override
-    public NbtCompound writeNbt(NbtCompound nbt) {
+    public synchronized NbtCompound writeNbt(NbtCompound nbt) {
         NbtList list = new NbtList();
         for (BlockPos pos : announceTilePositions) {
             list.add(NbtLong.of(pos.asLong()));
@@ -55,7 +55,7 @@ public class AnnounceTilePositionsSavedData extends PersistentState {
         return savedData;
     }
 
-    public void readNbt(NbtCompound nbt) {
+    public synchronized void readNbt(NbtCompound nbt) {
         NbtList list = nbt.getList("announceTilePositions", NbtElement.LONG_TYPE);
         announceTilePositions.clear();
         for (int i = 0; i < list.size(); i++) {

@@ -21,7 +21,16 @@ public class MainScreenHandler extends ScreenHandler {
 
     @Override
     public boolean canUse(PlayerEntity player) {
-        return true;
+        if (blockEntity == null || blockEntity.isRemoved()) {
+            return false;
+        }
+        if (player == null) {
+            return true;
+        }
+        if (blockEntity.getWorld() != null && blockEntity.getWorld().getBlockEntity(blockEntity.getPos()) != blockEntity) {
+            return false;
+        }
+        return AnnounceTile.isUsableAt(blockEntity, player.getX(), player.getY(), player.getZ());
     }
 
     @Override

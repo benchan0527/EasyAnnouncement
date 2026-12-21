@@ -138,7 +138,7 @@ public class PlatformSelectionScreen extends Screen {
                     visibleIds.add(info.platformId);
                 }
                 selectedPlatforms.retainAll(visibleIds);
-                mtrPlatforms.sort(Comparator.comparing(p -> p.platformDisplayName));
+                mtrPlatforms.sort((a, b) -> comparePlatformNames(a.platformDisplayName, b.platformDisplayName));
             }
         } catch (Throwable t) {
             LOGGER.warn("[EasyAnnouncement] Failed to load MTR 4 platforms: {}", t.getMessage());
@@ -271,6 +271,45 @@ public class PlatformSelectionScreen extends Screen {
                 super.close();
             }
         }
+    }
+
+    /**
+     * Natural numeric sort for platform names (Platform 1, 2, ..., 10, 20 instead of 1, 10, 2, 20).
+     */
+    public static int comparePlatformNames(String a, String b) {
+        String sa = a != null ? a : "";
+        String sb = b != null ? b : "";
+        String numA = AnnounceReceiveFromServer.extractNumberFromText(sa);
+        String numB = AnnounceReceiveFromServer.extractNumberFromText(sb);
+        if (numA != null && numB != null) {
+            try {
+                int cmp = Long.compare(Long.parseLong(numA), Long.parseLong(numB));
+                if (cmp != 0) return cmp;
+            } catch (NumberFormatException ignored) {}
+        } else if (numA != null) {
+            return -1;
+        } else if (numB != null) {
+            return 1;
+        }
+        return sa.compareToIgnoreCase(sb);
+    }
+
+    @Override
+    public boolean mouseScrolled(double mouseX, double mouseY, double amount) {
+        if (maxScroll > 0) {
+            int next = amount > 0 ? Math.max(0, scrollOffset - 1) : Math.min(maxScroll, scrollOffset + 1);
+            if (next != scrollOffset) {
+                scrollOffset = next;
+                updateButtons();
+                return true;
+            }
+        }
+        return super.mouseScrolled(mouseX, mouseY, amount);
+    }
+
+    @Override
+    public boolean shouldPause() {
+        return false;
     }
 
     @Override

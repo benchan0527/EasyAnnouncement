@@ -73,12 +73,18 @@ public class AnnounceReceiveFromServer {
         public final AnnouncementContext context;
         public final boolean isRepeat;
         public final long playbackId;
+        final Runnable testBody;
 
         public QueuedAnnouncement(List<AnnouncementEntry> entries, AnnouncementContext context, boolean isRepeat, long playbackId) {
+            this(entries, context, isRepeat, playbackId, null);
+        }
+
+        QueuedAnnouncement(List<AnnouncementEntry> entries, AnnouncementContext context, boolean isRepeat, long playbackId, Runnable testBody) {
             this.entries = entries;
             this.context = context;
             this.isRepeat = isRepeat;
             this.playbackId = playbackId;
+            this.testBody = testBody;
         }
     }
 
@@ -146,9 +152,15 @@ public class AnnounceReceiveFromServer {
             final boolean finalHasRoutes = hasRoutes;
 
             client.execute(() -> {
+                AnnounceTile targetTile = null;
                 if (client.world != null && client.world.getBlockEntity(pos) instanceof AnnounceTile tile) {
+                    targetTile = tile;
+                } else if (client.currentScreen instanceof MainScreen ms && ms.isForBlockPos(pos)) {
+                    targetTile = ms.getScreenHandler().getBlockEntity();
+                }
+                if (targetTile != null) {
                     if (finalHasRoutes) {
-                        tile.receiveConfigUpdate(
+                        targetTile.receiveConfigUpdate(
                             seconds, selectedPlatforms, entries, repeatEntries,
                             volume, range, attenuationType, boundingBoxEnabled,
                             startX, startY, startZ, endX, endY, endZ,
@@ -156,7 +168,7 @@ public class AnnounceReceiveFromServer {
                             selectedRoutes
                         );
                     } else {
-                        tile.receiveConfigUpdate(
+                        targetTile.receiveConfigUpdate(
                             seconds, selectedPlatforms, entries, repeatEntries,
                             volume, range, attenuationType, boundingBoxEnabled,
                             startX, startY, startZ, endX, endY, endZ,
@@ -182,6 +194,10 @@ public class AnnounceReceiveFromServer {
                 cfg.endZ = endZ;
                 cfg.excludePlayersAbove = excludePlayersAbove;
                 blockConfigs.put(pos.toImmutable(), cfg);
+
+                if (client.currentScreen instanceof MainScreen mainScreen && mainScreen.isForBlockPos(pos)) {
+                    mainScreen.reloadFromTile();
+                }
             });
         });
 
@@ -488,30 +504,46 @@ public class AnnounceReceiveFromServer {
 
         Thread worker = new Thread(() -> {
             boolean completedNormally = false;
+            boolean abortedOutOfRange = false;
+            int clipsPlayed = 0;
             final long taskStartTime = System.currentTimeMillis();
             try {
                 // Play each entry SEQUENTIALLY (no overlap) while interpreting delaySeconds as offset from taskStartTime
                 for (AnnouncementEntry entry : task.entries) {
                     if (Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen) break;
-                    if (!isPlayerInRange(client, pos, cfg)) break;
+                    if (!isPlayerInRange(client, pos, cfg)) {
+                        abortedOutOfRange = true;
+                        break;
+                    }
                     if (entry.isEmpty()) continue;
 
                     long remainingMs;
                     while ((remainingMs = computeRemainingEntryWaitMs(taskStartTime, entry.getDelaySeconds(), System.currentTimeMillis())) > 0) {
                         if (Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen) break;
-                        if (!isPlayerInRange(client, pos, cfg)) break;
+                        if (!isPlayerInRange(client, pos, cfg)) {
+                            abortedOutOfRange = true;
+                            break;
+                        }
                         Thread.sleep(Math.min(50L, remainingMs));
                     }
-                    if (Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen) break;
-                    if (!isPlayerInRange(client, pos, cfg)) break;
+                    if (abortedOutOfRange || Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen) break;
+                    if (!isPlayerInRange(client, pos, cfg)) {
+                        abortedOutOfRange = true;
+                        break;
+                    }
 
                     List<SoundData> soundDataList = loadAnnouncementSequence(entry.getJsonName(), task.context);
                     if (soundDataList.isEmpty()) continue;
 
-                    playSoundsSequential(client, pos, ctrl, myGen, soundDataList, cfg);
+                    int played = playSoundsSequential(client, pos, ctrl, myGen, soundDataList, cfg);
+                    if (played < 0) {
+                        abortedOutOfRange = true;
+                        break;
+                    }
+                    clipsPlayed += played;
                 }
 
-                if (!Thread.currentThread().isInterrupted() && ctrl.generation.get() == myGen) {
+                if (!abortedOutOfRange && clipsPlayed > 0 && !Thread.currentThread().isInterrupted() && ctrl.generation.get() == myGen) {
                     completedNormally = true;
                 }
             } catch (InterruptedException e) {
@@ -559,15 +591,16 @@ public class AnnounceReceiveFromServer {
         worker.start();
     }
 
-    private static void playSoundsSequential(MinecraftClient client, BlockPos pos, PlaybackController ctrl, long myGen,
-                                             List<SoundData> soundDataList, ClientBlockConfig cfg) throws InterruptedException {
+    private static int playSoundsSequential(MinecraftClient client, BlockPos pos, PlaybackController ctrl, long myGen,
+                                            List<SoundData> soundDataList, ClientBlockConfig cfg) throws InterruptedException {
         SoundManager soundManager = client.getSoundManager();
-        if (soundManager == null) return;
+        if (soundManager == null) return 0;
         Random random = Random.create();
+        int playedCount = 0;
 
         for (SoundData soundData : soundDataList) {
-            if (Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen) return;
-            if (!isPlayerInRange(client, pos, cfg)) return;
+            if (Thread.currentThread().isInterrupted() || ctrl.generation.get() != myGen) return playedCount;
+            if (!isPlayerInRange(client, pos, cfg)) return -1;
 
             Identifier soundId = soundData.soundPath.contains(":")
                 ? Identifier.tryParse(soundData.soundPath)
@@ -581,15 +614,16 @@ public class AnnounceReceiveFromServer {
             if (instance == null) continue;
 
             synchronized (ctrl.lock) {
-                if (ctrl.generation.get() != myGen) return;
+                if (ctrl.generation.get() != myGen) return playedCount;
                 ctrl.activeSound = instance;
             }
 
             try {
                 client.submit(() -> soundManager.play(instance)).get(2, TimeUnit.SECONDS);
+                playedCount++;
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
-                return;
+                return playedCount;
             } catch (Exception e) {
                 continue;
             }
@@ -599,9 +633,13 @@ public class AnnounceReceiveFromServer {
 
             long start = System.currentTimeMillis();
             while (ctrl.generation.get() == myGen) {
-                if (Thread.currentThread().isInterrupted() || !isPlayerInRange(client, pos, cfg)) {
+                if (Thread.currentThread().isInterrupted()) {
                     client.execute(() -> soundManager.stop(instance));
-                    return;
+                    return playedCount;
+                }
+                if (!isPlayerInRange(client, pos, cfg)) {
+                    client.execute(() -> soundManager.stop(instance));
+                    return -1;
                 }
                 boolean playing;
                 try {
@@ -610,7 +648,7 @@ public class AnnounceReceiveFromServer {
                 } catch (InterruptedException ie) {
                     client.execute(() -> soundManager.stop(instance));
                     Thread.currentThread().interrupt();
-                    return;
+                    return playedCount;
                 } catch (Exception e) {
                     break;
                 }
@@ -623,6 +661,65 @@ public class AnnounceReceiveFromServer {
                 Thread.sleep(50L);
             }
         }
+        return playedCount;
+    }
+
+    /**
+     * Test hook for exercising real multi-threaded PlaybackController preemption, queueing & cancellation.
+     */
+    public static void enqueueForTest(BlockPos pos, boolean isRepeat, long playbackId, Runnable body) {
+        BlockPos key = pos.toImmutable();
+        PlaybackController ctrl = controllers.computeIfAbsent(key, k -> new PlaybackController());
+        synchronized (ctrl.lock) {
+            if (ctrl.playing) {
+                if (isRepeat) {
+                    return;
+                }
+                if (ctrl.playingRepeat) {
+                    interruptControllerLocked(null, ctrl);
+                    startTestTaskLocked(ctrl, false, playbackId, body);
+                } else if (ctrl.triggerQueue.size() < 8) {
+                    ctrl.triggerQueue.addLast(new QueuedAnnouncement(List.of(), null, false, playbackId, body));
+                }
+                return;
+            }
+            startTestTaskLocked(ctrl, isRepeat, playbackId, body);
+        }
+    }
+
+    private static void startTestTaskLocked(PlaybackController ctrl, boolean isRepeat, long playbackId, Runnable body) {
+        final long myGen = ctrl.generation.incrementAndGet();
+        ctrl.playing = true;
+        ctrl.playingRepeat = isRepeat;
+        Thread worker = new Thread(() -> {
+            try {
+                if (body != null) {
+                    body.run();
+                }
+            } finally {
+                synchronized (ctrl.lock) {
+                    if (ctrl.generation.get() == myGen) {
+                        ctrl.playing = false;
+                        ctrl.playingRepeat = false;
+                        ctrl.activeThread = null;
+                        ctrl.activeSound = null;
+                        QueuedAnnouncement next = ctrl.triggerQueue.pollFirst();
+                        if (next != null) {
+                            startTestTaskLocked(ctrl, next.isRepeat, next.playbackId, next.testBody);
+                        }
+                    }
+                }
+            }
+        }, "EA-TestPlayer-" + playbackId);
+        worker.setDaemon(true);
+        ctrl.activeThread = worker;
+        worker.start();
+    }
+
+    public static void stopForTest(BlockPos pos) {
+        BlockPos key = pos.toImmutable();
+        stopActiveAnnouncements(null, key);
+        controllers.remove(key);
     }
 
     /**
@@ -684,6 +781,60 @@ public class AnnounceReceiveFromServer {
     // ========================================================================
     // SOUND SEQUENCE LOADING & VARIABLE SUBSTITUTION
     // ========================================================================
+    public static final class SoundStep {
+        public final String soundPath;
+        public final double durationSeconds;
+
+        public SoundStep(String soundPath, double durationSeconds) {
+            this.soundPath = soundPath;
+            this.durationSeconds = durationSeconds;
+        }
+    }
+
+    public static List<SoundStep> parseAnnouncementJson(java.io.Reader reader, String defaultNamespace) {
+        List<SoundStep> steps = new ArrayList<>();
+        if (reader == null) return steps;
+        String ns = (defaultNamespace != null && !defaultNamespace.isEmpty()) ? defaultNamespace : Easyannouncement.MOD_ID;
+        try {
+            Gson gson = new Gson();
+            JsonObject jsonObj = gson.fromJson(reader, JsonObject.class);
+            if (jsonObj == null || !jsonObj.has("sounds") || !jsonObj.get("sounds").isJsonArray()) {
+                return steps;
+            }
+            JsonArray soundsArr = jsonObj.getAsJsonArray("sounds");
+            for (int i = 0; i < soundsArr.size(); i++) {
+                try {
+                    if (!soundsArr.get(i).isJsonObject()) continue;
+                    JsonObject soundObj = soundsArr.get(i).getAsJsonObject();
+                    String rawPath = null;
+                    if (soundObj.has("soundPath") && !soundObj.get("soundPath").isJsonNull()) {
+                        rawPath = soundObj.get("soundPath").getAsString();
+                    } else if (soundObj.has("soundId") && !soundObj.get("soundId").isJsonNull()) {
+                        rawPath = soundObj.get("soundId").getAsString();
+                    }
+                    if (rawPath == null) continue;
+                    rawPath = rawPath.trim();
+                    if (rawPath.isEmpty()) continue;
+                    if (!rawPath.contains(":")) {
+                        rawPath = ns + ":" + rawPath;
+                    }
+                    double duration = 0.0;
+                    if (soundObj.has("duration") && !soundObj.get("duration").isJsonNull()) {
+                        try {
+                            duration = Math.max(0.0, soundObj.get("duration").getAsDouble());
+                        } catch (Exception ignored) {}
+                    }
+                    steps.add(new SoundStep(rawPath, duration));
+                } catch (Exception e) {
+                    LOGGER.debug("[EasyAnnouncement] Skipping malformed sound entry: {}", e.getMessage());
+                }
+            }
+        } catch (Exception e) {
+            LOGGER.debug("[EasyAnnouncement] Failed parsing announcement JSON: {}", e.getMessage());
+        }
+        return steps;
+    }
+
     private static List<SoundData> loadAnnouncementSequence(String jsonName, AnnouncementContext context) {
         List<SoundData> soundDataList = new ArrayList<>();
         String trimmed = jsonName == null ? "" : jsonName.trim();
@@ -721,30 +872,13 @@ public class AnnounceReceiveFromServer {
                 return soundDataList;
             }
 
-            try (InputStream is = resourceOpt.get().getInputStream()) {
-                Gson gson = new Gson();
-                JsonObject jsonObj = gson.fromJson(new InputStreamReader(is, StandardCharsets.UTF_8), JsonObject.class);
-                if (jsonObj == null || !jsonObj.has("sounds")) return soundDataList;
-
-                JsonArray soundsArr = jsonObj.getAsJsonArray("sounds");
-                if (soundsArr == null || soundsArr.isEmpty()) return soundDataList;
-
-                for (int i = 0; i < soundsArr.size(); i++) {
-                    try {
-                        JsonObject soundObj = soundsArr.get(i).getAsJsonObject();
-                        if (!soundObj.has("soundPath")) continue;
-
-                        String rawPath = soundObj.get("soundPath").getAsString();
-                        if (!rawPath.contains(":")) {
-                            rawPath = jsonNamespace + ":" + rawPath;
-                        }
-
-                        List<String> formatted = getFormattedAnnouncement(rawPath, context);
-                        for (String path : formatted) {
-                            soundDataList.add(new SoundData(path, 0.0));
-                        }
-                    } catch (Exception e) {
-                        LOGGER.debug("[EasyAnnouncement] Skipping malformed sound entry: {}", e.getMessage());
+            try (InputStream is = resourceOpt.get().getInputStream();
+                 InputStreamReader reader = new InputStreamReader(is, StandardCharsets.UTF_8)) {
+                List<SoundStep> steps = parseAnnouncementJson(reader, jsonNamespace);
+                for (SoundStep step : steps) {
+                    List<String> formatted = getFormattedAnnouncement(step.soundPath, context);
+                    for (String path : formatted) {
+                        soundDataList.add(new SoundData(path, step.durationSeconds));
                     }
                 }
             }
@@ -821,14 +955,19 @@ public class AnnounceReceiveFromServer {
 
     public static String sanitizeSoundIdentifier(String raw) {
         if (raw == null || raw.isEmpty()) return "";
-        if (raw.contains(":")) {
-            String[] parts = raw.split(":", 2);
+        String trimmed = raw.trim();
+        if (trimmed.contains(":")) {
+            String[] parts = trimmed.split(":", 2);
             String ns = parts[0].toLowerCase(Locale.ENGLISH).replaceAll("[^a-z0-9._-]", "");
-            String path = parts[1].toLowerCase(Locale.ENGLISH).replaceAll("[^a-z0-9/._-]", "");
+            String path = parts[1].toLowerCase(Locale.ENGLISH)
+                .replaceAll("[^a-z0-9/._-]", "")
+                .replaceAll("^\\.+|\\.+$", "");
             if (ns.isEmpty() || path.isEmpty()) return "";
             return ns + ":" + path;
         }
-        return raw.toLowerCase(Locale.ENGLISH).replaceAll("[^a-z0-9/._-]", "");
+        return trimmed.toLowerCase(Locale.ENGLISH)
+            .replaceAll("[^a-z0-9/._-]", "")
+            .replaceAll("^\\.+|\\.+$", "");
     }
 
     // ========================================================================
@@ -1022,13 +1161,57 @@ public class AnnounceReceiveFromServer {
         return extractEnglishNoSpace(text);
     }
 
+    private static double estimateJsonDurationSeconds(MinecraftClient client, String jsonName) {
+        if (client == null || client.getResourceManager() == null || jsonName == null) return 0.0;
+        String trimmed = jsonName.trim();
+        if (trimmed.isEmpty()) return 0.0;
+        String jsonNamespace;
+        Identifier jsonId;
+        if (trimmed.contains(":")) {
+            String[] parts = trimmed.split(":", 2);
+            jsonNamespace = parts[0];
+            jsonId = Identifier.tryParse(parts[0] + ":sounds/" + parts[1] + ".json");
+        } else {
+            jsonNamespace = Easyannouncement.MOD_ID;
+            jsonId = Identifier.tryParse(Easyannouncement.MOD_ID + ":sounds/" + trimmed + ".json");
+        }
+        if (jsonId == null) return 0.0;
+        try {
+            Optional<Resource> resOpt = client.getResourceManager().getResource(jsonId);
+            if (resOpt.isEmpty()) return 0.0;
+            try (InputStream is = resOpt.get().getInputStream();
+                 InputStreamReader reader = new InputStreamReader(is, StandardCharsets.UTF_8)) {
+                double total = 0.0;
+                for (SoundStep step : parseAnnouncementJson(reader, jsonNamespace)) {
+                    total += Math.max(0.0, step.durationSeconds);
+                }
+                return total;
+            }
+        } catch (Exception ignored) {
+            return 0.0;
+        }
+    }
+
     public static int calculateRepeatIntervalSeconds(List<AnnouncementEntry> repeatEntries) {
         if (repeatEntries == null || repeatEntries.isEmpty()) return 60;
-        int total = 0;
+        MinecraftClient client = null;
+        try {
+            client = MinecraftClient.getInstance();
+        } catch (Throwable ignored) {}
+
+        double maxEndSeconds = 0.0;
+        double runningEndSeconds = 0.0;
         for (AnnouncementEntry entry : repeatEntries) {
-            total += Math.max(0, entry.getDelaySeconds());
+            if (entry == null || entry.isEmpty()) continue;
+            double startSec = Math.max(runningEndSeconds, Math.max(0, entry.getDelaySeconds()));
+            double durationSec = estimateJsonDurationSeconds(client, entry.getJsonName());
+            runningEndSeconds = startSec + durationSec;
+            if (runningEndSeconds > maxEndSeconds) {
+                maxEndSeconds = runningEndSeconds;
+            }
         }
-        return Math.max(total, 60);
+        int computed = (int) Math.ceil(maxEndSeconds);
+        return computed > 0 ? computed : 60;
     }
 
     // ========================================================================

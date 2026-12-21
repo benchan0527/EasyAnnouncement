@@ -27,6 +27,24 @@ public class JsonSelectionScreen extends Screen {
     
     private int scrollOffset = 0;
     private final int maxVisibleItems = 8;
+    private static final int ITEM_SPACING = 28;
+
+    private int getSearchY() {
+        return Math.max(30, Math.min(50, this.height / 8));
+    }
+
+    private int getListStartY() {
+        return getSearchY() + 32;
+    }
+
+    private int getBottomY() {
+        return this.height - 26;
+    }
+
+    private int getVisibleItemCount() {
+        int availableHeight = Math.max(ITEM_SPACING, getBottomY() - getListStartY() - 8);
+        return Math.max(1, Math.min(maxVisibleItems, availableHeight / ITEM_SPACING));
+    }
     
     // Color scheme
     private static final int BACKGROUND_COLOR = 0x88000000;
@@ -70,59 +88,52 @@ public class JsonSelectionScreen extends Screen {
     protected void init() {
         this.clearChildren();
         jsonButtons = new ArrayList<>();
-        
-        int[] panelDims = calculatePanelDimensions();
-        int panelX = panelDims[0];
-        int panelY = panelDims[1];
-        int panelWidth = panelDims[2];
-        int panelHeight = panelDims[3];
-        
-        // Match main screen: centered controls, 200x20 buttons, 40px spacing
+
         int buttonWidth = 200;
         int buttonHeight = 20;
         int x = this.width / 2 - buttonWidth / 2;
-        int yStart = Math.max(20, this.height / 4);
-        int yOffset = 40;
+        int yStart = getSearchY();
+        int listStartY = getListStartY();
+        int visibleCount = getVisibleItemCount();
+        scrollOffset = Math.max(0, Math.min(scrollOffset, Math.max(0, filteredJsonFiles.size() - visibleCount)));
 
-        searchField = new TextFieldWidget(textRenderer, x, yStart, buttonWidth, buttonHeight, 
+        searchField = new TextFieldWidget(textRenderer, x, yStart, buttonWidth, buttonHeight,
                                          Text.translatable("gui.easyannouncement.search"));
         searchField.setText(searchText);
         searchField.setMaxLength(256);
         searchField.setChangedListener(this::onSearchChanged);
         addDrawableChild(searchField);
-        
-        int listStartY = yStart + yOffset;
-        int spacing = 35;
-        
-        for (int i = 0; i < maxVisibleItems && (i + scrollOffset) < filteredJsonFiles.size(); i++) {
+
+        for (int i = 0; i < visibleCount && (i + scrollOffset) < filteredJsonFiles.size(); i++) {
             final int fileIndex = i + scrollOffset;
             String jsonName = filteredJsonFiles.get(fileIndex);
-            int y = listStartY + i * spacing;
+            int y = listStartY + i * ITEM_SPACING;
             String displayText = jsonName.isEmpty() ? Text.translatable("gui.easyannouncement.empty").getString() : jsonName;
             ButtonWidget jsonButton = ButtonWidget.builder(Text.literal(displayText), button -> selectJson(jsonName))
                 .dimensions(x, y, buttonWidth, buttonHeight).build();
-            
+
             jsonButtons.add(jsonButton);
             addDrawableChild(jsonButton);
         }
-        
-        int bottomY = Math.min(this.height - 30, listStartY + maxVisibleItems * spacing + 20);
-        
+
+        int bottomY = getBottomY();
+        int halfWidth = (buttonWidth - 6) / 2;
+
         ButtonWidget clearButton = ButtonWidget.builder(Text.translatable("gui.easyannouncement.clear"), button -> clearSearch())
-            .dimensions(x, bottomY, buttonWidth, buttonHeight).build();
+            .dimensions(x, bottomY, halfWidth, buttonHeight).build();
         addDrawableChild(clearButton);
-        
+
         cancelButton = ButtonWidget.builder(Text.translatable("gui.easyannouncement.cancel"), button -> close())
-            .dimensions(x, bottomY + yOffset, buttonWidth, buttonHeight).build();
+            .dimensions(x + halfWidth + 6, bottomY, halfWidth, buttonHeight).build();
         addDrawableChild(cancelButton);
-        
+
         setFocused(searchField);
     }
-    
+
     // Rebuild only the JSON list buttons to preserve focus on the search field
     private void refreshJsonButtons() {
         if (searchField == null) return;
-        
+
         // Remove existing json buttons from the screen and list
         if (jsonButtons != null) {
             for (ButtonWidget btn : jsonButtons) {
@@ -132,26 +143,25 @@ public class JsonSelectionScreen extends Screen {
         } else {
             jsonButtons = new ArrayList<>();
         }
-        
+
         int buttonWidth = 200;
         int buttonHeight = 20;
         int x = this.width / 2 - buttonWidth / 2;
-        int yStart = Math.max(20, this.height / 4);
-        int yOffset = 40;
-        int listStartY = yStart + yOffset;
-        int spacing = 35;
-        
-        for (int i = 0; i < maxVisibleItems && (i + scrollOffset) < filteredJsonFiles.size(); i++) {
+        int listStartY = getListStartY();
+        int visibleCount = getVisibleItemCount();
+        scrollOffset = Math.max(0, Math.min(scrollOffset, Math.max(0, filteredJsonFiles.size() - visibleCount)));
+
+        for (int i = 0; i < visibleCount && (i + scrollOffset) < filteredJsonFiles.size(); i++) {
             final int fileIndex = i + scrollOffset;
             String jsonName = filteredJsonFiles.get(fileIndex);
-            int y = listStartY + i * spacing;
+            int y = listStartY + i * ITEM_SPACING;
             String displayText = jsonName.isEmpty() ? Text.translatable("gui.easyannouncement.empty").getString() : jsonName;
             ButtonWidget jsonButton = ButtonWidget.builder(Text.literal(displayText), button -> selectJson(jsonName))
                 .dimensions(x, y, buttonWidth, buttonHeight).build();
             jsonButtons.add(jsonButton);
             addDrawableChild(jsonButton);
         }
-        
+
         // Ensure the search field remains focused for continuous typing
         setFocused(searchField);
     }
@@ -194,10 +204,15 @@ public class JsonSelectionScreen extends Screen {
     }
     
     private void scrollDown() {
-        if (scrollOffset < filteredJsonFiles.size() - maxVisibleItems) {
+        if (scrollOffset < filteredJsonFiles.size() - getVisibleItemCount()) {
             scrollOffset++;
             refreshJsonButtons();
         }
+    }
+
+    @Override
+    public boolean shouldPause() {
+        return false;
     }
     
     @Override
@@ -208,22 +223,20 @@ public class JsonSelectionScreen extends Screen {
     @Override
     public void render(DrawContext context, int mouseX, int mouseY, float delta) {
         this.renderBackground(context);
-        context.drawCenteredTextWithShadow(textRenderer, title, width / 2, 15, 0xFFFFFF);
-        
+        context.drawCenteredTextWithShadow(textRenderer, title, width / 2, 12, 0xFFFFFF);
+
         // Draw a minimal scrollbar if needed
+        int visibleCount = getVisibleItemCount();
         int totalItems = filteredJsonFiles.size();
-        if (totalItems > maxVisibleItems) {
-            int[] panelDims = calculatePanelDimensions();
+        if (totalItems > visibleCount) {
             int buttonWidth = 200;
             int x = this.width / 2 - buttonWidth / 2;
-            int yStart = Math.max(20, this.height / 4);
-            int listStartY = yStart + 40;
-            int spacing = 35;
+            int listStartY = getListStartY();
             int trackX = x + buttonWidth + 6; // small scrollbar at right edge of list
             int trackTop = listStartY;
-            int trackHeight = maxVisibleItems * spacing - 4;
-            int maxOffset = Math.max(0, totalItems - maxVisibleItems);
-            int thumbHeight = Math.max(20, (int)Math.round((double)trackHeight * maxVisibleItems / totalItems));
+            int trackHeight = visibleCount * ITEM_SPACING - 4;
+            int maxOffset = Math.max(0, totalItems - visibleCount);
+            int thumbHeight = Math.max(20, (int)Math.round((double)trackHeight * visibleCount / totalItems));
             int thumbY = trackTop;
             if (maxOffset > 0) {
                 thumbY = trackTop + (int)Math.round((double)(trackHeight - thumbHeight) * scrollOffset / maxOffset);
@@ -234,12 +247,12 @@ public class JsonSelectionScreen extends Screen {
             int thumbColor = draggingScrollbar ? 0xFFAAAAAA : 0xFF888888;
             context.fill(trackX, thumbY, trackX + 4, thumbY + thumbHeight, thumbColor);
         }
-        
+
         super.render(context, mouseX, mouseY, delta);
     }
 
     private void setScrollOffset(int newOffset) {
-        int maxOffset = Math.max(0, filteredJsonFiles.size() - maxVisibleItems);
+        int maxOffset = Math.max(0, filteredJsonFiles.size() - getVisibleItemCount());
         int clamped = Math.max(0, Math.min(maxOffset, newOffset));
         if (clamped != scrollOffset) {
             scrollOffset = clamped;
@@ -248,16 +261,13 @@ public class JsonSelectionScreen extends Screen {
     }
 
     private int computeOffsetFromMouseY(double mouseY) {
+        int visibleCount = getVisibleItemCount();
         int totalItems = filteredJsonFiles.size();
-        int maxOffset = Math.max(0, totalItems - maxVisibleItems);
+        int maxOffset = Math.max(0, totalItems - visibleCount);
         if (maxOffset == 0) return 0;
-        int buttonWidth = 200;
-        int yStart = Math.max(20, this.height / 4);
-        int listStartY = yStart + 40;
-        int spacing = 35;
-        int trackTop = listStartY;
-        int trackHeight = maxVisibleItems * spacing - 4;
-        int thumbHeight = Math.max(20, (int)Math.round((double)trackHeight * maxVisibleItems / totalItems));
+        int trackTop = getListStartY();
+        int trackHeight = visibleCount * ITEM_SPACING - 4;
+        int thumbHeight = Math.max(20, (int)Math.round((double)trackHeight * visibleCount / totalItems));
         double clampedY = Math.max(trackTop, Math.min(mouseY - thumbHeight / 2.0, trackTop + trackHeight - thumbHeight));
         double ratio = (clampedY - trackTop) / (double)(trackHeight - thumbHeight);
         int offset = (int)Math.round(ratio * maxOffset);
@@ -266,7 +276,7 @@ public class JsonSelectionScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double amount) {
-        if (filteredJsonFiles.size() > maxVisibleItems) {
+        if (filteredJsonFiles.size() > getVisibleItemCount()) {
             int delta = amount > 0 ? -1 : 1;
             setScrollOffset(scrollOffset + delta);
             return true;
@@ -276,15 +286,13 @@ public class JsonSelectionScreen extends Screen {
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
-        if (filteredJsonFiles.size() > maxVisibleItems && button == 0) {
+        int visibleCount = getVisibleItemCount();
+        if (filteredJsonFiles.size() > visibleCount && button == 0) {
             int buttonWidth = 200;
             int x = this.width / 2 - buttonWidth / 2;
-            int yStart = Math.max(20, this.height / 4);
-            int listStartY = yStart + 40;
-            int spacing = 35;
             int trackX = x + buttonWidth + 6;
-            int trackTop = listStartY;
-            int trackHeight = maxVisibleItems * spacing - 4;
+            int trackTop = getListStartY();
+            int trackHeight = visibleCount * ITEM_SPACING - 4;
             if (mouseX >= trackX - 2 && mouseX <= trackX + 6 && mouseY >= trackTop && mouseY <= trackTop + trackHeight) {
                 draggingScrollbar = true;
                 setScrollOffset(computeOffsetFromMouseY(mouseY));
